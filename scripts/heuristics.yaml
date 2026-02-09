@@ -1,0 +1,71 @@
+# Project Idea Mining Heuristics
+# Updated iteratively based on human feedback
+
+version: 4
+description: "v3 + builder intent signals (fork/create/build module/plugin)"
+
+# Score weights (higher = more likely project idea)
+weights:
+  # Content signals
+  word_count_min_100: 1.0      # Has substantial content
+  word_count_min_300: 1.5      # Has significant content
+  has_code: 2.0                # Contains code blocks
+  has_todos: 0.5               # Has actionable items
+  has_links: 0.5               # References external resources
+  
+  # Title signals (regex patterns)
+  title_patterns:
+    - pattern: "(?i)(app|tool|build|create|project|idea|prototype|mvp)"
+      weight: 2.0
+    - pattern: "(?i)(system|engine|framework|library|plugin)"
+      weight: 1.5
+    - pattern: "(?i)(api|backend|frontend|ui|ux)"
+      weight: 1.0
+  
+  # Idea seed keywords (boost short docs with these)
+  idea_keywords:
+    - pattern: "(?i)(idea|what if|could we|wouldn't it be|imagine|concept)"
+      weight: 2.5
+    - pattern: "(?i)(nostr|bitcoin|lightning|fedimint)"
+      weight: 1.5
+    - pattern: "(?i)(audio|midi|synth|plugin|daw)"
+      weight: 1.5
+    # Builder intent signals
+    - pattern: "(?i)(fork|create|build).*(module|plugin)"
+      weight: 2.5
+    - pattern: "(?i)(my own|your own).*(module|plugin|sampler|synth)"
+      weight: 2.0
+  
+  # Folder signals
+  folder_patterns:
+    - pattern: "(?i)(project|build|dev|ideas|work)"
+      weight: 1.5
+    - pattern: "(?i)(archive|journal|daily|log)"
+      weight: -0.5
+  
+  # Negative signals (things that are NOT project ideas)
+  negative_patterns:
+    - pattern: "(?i)(expenses|invoice|taxes|receipt|parking)"
+      weight: -3.0
+    - pattern: "(?i)(shopping|groceries|todo|errands)"
+      weight: -2.0
+    - pattern: "(?i)(daily|this week|last week|week of|monday|tuesday|wednesday|thursday|friday)"
+      weight: -2.0
+    - pattern: "(?i)(work log|standup|sprint|retro)"
+      weight: -2.0
+    - pattern: "(?i)buildx"
+      weight: -3.0
+
+# Filters (hard cutoffs)
+filters:
+  min_word_count: 10           # Skip near-empty docs
+  exclude_file_types: []       # Include both md and csv
+  exclude_folders:
+    - "buildx"                 # Existing project work logs
+    - "The Work"               # Personal journaling folder
+  
+# Sampling config
+sampling:
+  batch_size: 10
+  strategy: "mixed"            # top, bottom, random, or mixed
+  # mixed = 4 top scores, 3 borderline, 3 random outliers

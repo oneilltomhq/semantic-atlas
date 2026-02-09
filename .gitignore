@@ -1,0 +1,8 @@
+legacy/
+data/
+node_modules/
+dist/
+*.npy
+*.env
+*.jsonl
+.npmrc
