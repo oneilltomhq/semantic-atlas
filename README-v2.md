@@ -6,8 +6,8 @@ where things you talked about cluster together in space.
 
 **Everything runs locally. Your conversations never leave your machine.**
 
-> **Status:** the pipeline (export → embed → cluster → topics) works end-to-end.
-> The 3D viewer is still being wired to this data flow.
+> **Status:** the full flow — export → embed → cluster → topics → 3D viewer —
+> works end-to-end. `run.sh` publishes the viewer's data automatically.
 
 ---
 
@@ -82,6 +82,8 @@ adding a new export only embeds the new conversations.
 python scripts/extract_cards_v2.py     # imports/*.zip  → data/cards_v2.jsonl
 python scripts/embed_and_cluster_v2.py # cards          → embeddings + clusters
 python scripts/bertopic_hierarchy.py   # embeddings     → topics + 3D coords
+cp data/{umap_3d.jsonl,topic_levels.json,topic_labels.json,cards_v2.jsonl} \
+   three-app/public/data/              # publish the 4 files the viewer fetches
 ```
 </details>
 

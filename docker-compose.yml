@@ -7,6 +7,8 @@ services:
     volumes:
       - ./imports:/app/imports
       - ./data:/app/data
+      # The viewer (three-app) serves files from public/data; publish there too.
+      - ./three-app/public/data:/app/viewer-data
       # Persist the embedding model + HuggingFace cache between runs.
       - hf-cache:/root/.cache/huggingface
 

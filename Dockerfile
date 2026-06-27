@@ -16,8 +16,15 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY scripts/ ./scripts/
 
 ENV SEMANTIC_ATLAS_IMPORTS=/app/imports \
-    SEMANTIC_ATLAS_DATA=/app/data
+    SEMANTIC_ATLAS_DATA=/app/data \
+    SEMANTIC_ATLAS_VIEWER_DATA=/app/viewer-data
 
+# After the pipeline, publish the four files the Vite viewer fetches into the
+# viewer-data mount (see docker-compose.yml: three-app/public/data).
 CMD ["sh", "-c", "python scripts/extract_cards_v2.py && \
                   python scripts/embed_and_cluster_v2.py && \
-                  python scripts/bertopic_hierarchy.py"]
+                  python scripts/bertopic_hierarchy.py && \
+                  mkdir -p \"$SEMANTIC_ATLAS_VIEWER_DATA\" && \
+                  for f in umap_3d.jsonl topic_levels.json topic_labels.json cards_v2.jsonl; do \
+                    cp \"$SEMANTIC_ATLAS_DATA/$f\" \"$SEMANTIC_ATLAS_VIEWER_DATA/$f\"; \
+                  done"]
