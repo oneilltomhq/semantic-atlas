@@ -1,0 +1,14 @@
+# Run the whole pipeline in a container — no local Python needed:
+#   docker compose up pipeline
+# Drop your export .zip(s) in ./imports first; results land in ./data.
+services:
+  pipeline:
+    build: .
+    volumes:
+      - ./imports:/app/imports
+      - ./data:/app/data
+      # Persist the embedding model + HuggingFace cache between runs.
+      - hf-cache:/root/.cache/huggingface
+
+volumes:
+  hf-cache:
