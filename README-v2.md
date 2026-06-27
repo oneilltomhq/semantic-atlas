@@ -6,8 +6,8 @@ where things you talked about cluster together in space.
 
 **Everything runs locally. Your conversations never leave your machine.**
 
-> **Status:** this is the target onboarding flow we're building toward. Steps marked
-> _(planned)_ aren't wired up yet. See [the current scripts](scripts/) for what runs today.
+> **Status:** the pipeline (export → embed → cluster → topics) works end-to-end.
+> The 3D viewer is still being wired to this data flow.
 
 ---
 
@@ -36,7 +36,10 @@ imports/
 └── claude-export.zip
 ```
 
-Filenames don't matter; the importer detects which provider each zip is. _(planned: direct zip reading)_
+Filenames don't matter and you can drop several (exports sometimes arrive split
+into multiple zips) — the importer reads them directly and detects which provider
+each one is. Re-importing the same data is safe: conversations are deduplicated,
+and newer exports update existing ones.
 
 ## 3. Run the pipeline
 
@@ -55,10 +58,22 @@ uv once (`curl -LsSf https://astral.sh/uv/install.sh | sh`) and you're set.
 **Don't want to touch Python at all?** Run the whole pipeline in a container instead:
 
 ```bash
-docker compose up pipeline   # _(planned)_
+docker compose up pipeline
 ```
 
 Same inputs (`imports/`), same outputs (`data/`), zero local Python setup.
+
+**Got a slow laptop?** Embedding is the one heavy step (~50 min on CPU for ~3k
+conversations). If you have a [Modal](https://modal.com) account, offload just
+that step to a GPU (~1–2 min):
+
+```bash
+uv run --with modal python scripts/embed_modal.py   # GPU-embed into the cache
+./run.sh                                             # rest runs locally, embeddings already cached
+```
+
+Embeddings are cached by content, so this is a one-time cost — re-running after
+adding a new export only embeds the new conversations.
 
 <details>
 <summary>What <code>run.sh</code> does under the hood</summary>
