@@ -13,6 +13,11 @@ let cards = {};          // id -> {title, card_text, source}
 let topicLevels = null;  // {ids, levels, level_order}
 let topicLabels = null;  // {level: {topicId: label}}
 let currentLevel = 'leaf';
+let colorMode = 'topic'; // 'topic' | 'time'
+let docOrder = [];       // buffer index -> doc index, sorted by updated_at
+let docTimes = [];       // doc index -> epoch seconds (0 if unknown)
+let timeMin = 0, timeMax = 1;
+let playback = { active: false, start: 0, durationMs: 20000 };
 
 // Color palette (extended for more topics)
 const COLORS = [
@@ -54,6 +59,16 @@ async function loadData() {
   // (Levels >= the leaf topic count are skipped by the pipeline, so e.g. a small
   // dataset may have no '50' level. Choose the available level closest to ~50.)
   currentLevel = pickDefaultLevel(topicLevels.level_order, 50);
+
+  // Timestamps per doc (aligned with positions/topicLevels order), and a
+  // chronological ordering so the GPU buffer can be laid out oldest-first —
+  // that makes playback a plain setDrawRange sweep.
+  docTimes = positions.map(p => cards[p.id]?.updated_at || 0);
+  const known = docTimes.filter(t => t > 0);
+  timeMin = known.length ? Math.min(...known) : 0;
+  timeMax = known.length ? Math.max(...known) : 1;
+  docOrder = positions.map((_, i) => i)
+    .sort((a, b) => (docTimes[a] || timeMin) - (docTimes[b] || timeMin));
 }
 
 function pickDefaultLevel(levelOrder, target) {
@@ -76,6 +91,17 @@ function getTopicForDoc(docIndex) {
 function getColorForTopic(topicId) {
   if (topicId === -1) return NOISE_COLOR;
   return COLORS[topicId % COLORS.length];
+}
+
+// Cool deep blue (oldest) -> cyan -> warm yellow (newest); reads well on the dark bg.
+const TIME_STOPS = [new THREE.Color(0x1a3a8f), new THREE.Color(0x2dd4bf), new THREE.Color(0xfde047)];
+
+function getColorForTime(epoch, target) {
+  const span = timeMax - timeMin || 1;
+  const t = Math.min(1, Math.max(0, ((epoch || timeMin) - timeMin) / span));
+  const seg = t < 0.5 ? 0 : 1;
+  const local = (t - seg * 0.5) * 2;
+  return target.lerpColors(TIME_STOPS[seg], TIME_STOPS[seg + 1], local);
 }
 
 function getLabelForTopic(topicId) {
@@ -111,6 +137,12 @@ async function init() {
   window.addEventListener('resize', onResize);
   renderer.domElement.addEventListener('mousemove', onMouseMove);
   renderer.domElement.addEventListener('click', onClick);
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'r' && !e.metaKey && !e.ctrlKey) {
+      controls.autoRotate = !controls.autoRotate;
+      controls.autoRotateSpeed = 0.6;
+    }
+  });
 
   // Adjust raycaster for points
   raycaster.params.Points.threshold = 0.3;
@@ -147,7 +179,9 @@ function createPoints() {
   const range = Math.max(maxX - minX, maxY - minY, maxZ - minZ);
   const scale = 20 / range;
 
-  positions.forEach((p, i) => {
+  // Buffer is laid out oldest-first (docOrder), so playback is a draw-range sweep.
+  docOrder.forEach((docIdx, i) => {
+    const p = positions[docIdx];
     posArray[i * 3] = (p.x - centerX) * scale;
     posArray[i * 3 + 1] = (p.y - centerY) * scale;
     posArray[i * 3 + 2] = (p.z - centerZ) * scale;
@@ -180,8 +214,12 @@ function updateColors(colorArray) {
 
   const color = new THREE.Color();
   for (let i = 0; i < count; i++) {
-    const topic = getTopicForDoc(i);
-    color.set(getColorForTopic(topic));
+    const docIdx = docOrder[i];
+    if (colorMode === 'time') {
+      getColorForTime(docTimes[docIdx], color);
+    } else {
+      color.set(getColorForTopic(getTopicForDoc(docIdx)));
+    }
     colorArray[i * 3] = color.r;
     colorArray[i * 3 + 1] = color.g;
     colorArray[i * 3 + 2] = color.b;
@@ -200,6 +238,35 @@ function onLevelChange(level) {
   updateLegend();
 }
 
+function setColorMode(mode) {
+  colorMode = mode;
+  document.getElementById('mode-topic').classList.toggle('active', mode === 'topic');
+  document.getElementById('mode-time').classList.toggle('active', mode === 'time');
+  updateColors();
+  updateLegend();
+}
+
+function startPlayback() {
+  playback.active = true;
+  playback.start = performance.now();
+  pointsMesh.geometry.setDrawRange(0, 0);
+}
+
+function tickPlayback() {
+  if (!playback.active) return;
+  const t = Math.min(1, (performance.now() - playback.start) / playback.durationMs);
+  const eased = t * t * (3 - 2 * t); // smoothstep
+  const count = Math.max(1, Math.round(eased * positions.length));
+  pointsMesh.geometry.setDrawRange(0, count);
+  const dateEl = document.getElementById('play-date');
+  dateEl.textContent = fmtDate(docTimes[docOrder[count - 1]]);
+  if (t >= 1) {
+    playback.active = false;
+    pointsMesh.geometry.setDrawRange(0, Infinity);
+    dateEl.textContent = '';
+  }
+}
+
 function updateSliderLabel() {
   const topicCount = getTopicCount();
   const levelLabel = currentLevel === 'leaf' ? 'Max Detail' : `${currentLevel} Topics`;
@@ -214,8 +281,24 @@ function getTopicCounts() {
   return counts;
 }
 
+function fmtDate(epoch) {
+  if (!epoch) return '?';
+  return new Date(epoch * 1000).toLocaleDateString(undefined, { month: 'short', year: 'numeric' });
+}
+
 function updateLegend() {
   const legend = document.getElementById('legend');
+
+  if (colorMode === 'time') {
+    const stops = TIME_STOPS.map(c => '#' + c.getHexString()).join(', ');
+    legend.innerHTML = `
+      <div class="legend-title">Recency</div>
+      <div class="time-gradient" style="background:linear-gradient(to right, ${stops})"></div>
+      <div class="time-range"><span>${fmtDate(timeMin)}</span><span>${fmtDate(timeMax)}</span></div>
+    `;
+    return;
+  }
+
   const counts = getTopicCounts();
   const labels = topicLabels[currentLevel] || {};
   
@@ -277,8 +360,19 @@ function createUI() {
       <span>Broad (${broadLevel})</span>
       <span>Detailed (${leafTopicCount()})</span>
     </div>
+    <div id="mode-row">
+      <span class="mode-group">
+        <button id="mode-topic" class="mode-btn active">Topic</button><button id="mode-time" class="mode-btn">Time</button>
+      </span>
+      <button id="play-btn" class="mode-btn">&#9654; Replay history</button>
+      <span id="play-date"></span>
+    </div>
   `;
   document.body.appendChild(sliderContainer);
+
+  document.getElementById('mode-topic').addEventListener('click', () => setColorMode('topic'));
+  document.getElementById('mode-time').addEventListener('click', () => setColorMode('time'));
+  document.getElementById('play-btn').addEventListener('click', startPlayback);
 
   const slider = document.getElementById('level-slider');
   slider.addEventListener('input', (e) => {
@@ -385,6 +479,43 @@ function createUI() {
       opacity: 0.6;
       margin-top: 5px;
     }
+    #mode-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-top: 12px;
+      justify-content: center;
+    }
+    .mode-btn {
+      background: rgba(255,255,255,0.1);
+      border: 1px solid rgba(255,255,255,0.2);
+      color: white;
+      font-size: 12px;
+      padding: 4px 12px;
+      cursor: pointer;
+    }
+    .mode-btn:hover { background: rgba(255,255,255,0.2); }
+    .mode-btn.active { background: rgba(255,255,255,0.3); }
+    .mode-group .mode-btn:first-child { border-radius: 5px 0 0 5px; border-right: none; }
+    .mode-group .mode-btn:last-child { border-radius: 0 5px 5px 0; }
+    #play-btn { border-radius: 5px; }
+    #play-date {
+      font-size: 12px;
+      min-width: 70px;
+      opacity: 0.8;
+      font-variant-numeric: tabular-nums;
+    }
+    .time-gradient {
+      height: 10px;
+      border-radius: 5px;
+      margin: 6px 0 4px;
+    }
+    .time-range {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      opacity: 0.6;
+    }
     #info {
       position: fixed;
       top: 20px;
@@ -470,7 +601,7 @@ function updateInfo(index) {
     const topicCount = getTopicCount();
     info.innerHTML = `
       <h2>Conversation Explorer</h2>
-      <p>5,155 AI conversations • ${topicCount} topics</p>
+      <p>${positions.length.toLocaleString()} AI conversations • ${topicCount} topics</p>
       <p>Hover over points to explore</p>
     `;
     return;
@@ -515,7 +646,7 @@ function onMouseMove(e) {
   const intersects = raycaster.intersectObject(pointsMesh);
 
   if (intersects.length > 0) {
-    const index = intersects[0].index;
+    const index = docOrder[intersects[0].index]; // buffer idx -> doc idx
     if (hoveredIndex !== index) {
       hoveredIndex = index;
       updateInfo(index);
@@ -543,6 +674,7 @@ function onResize() {
 }
 
 function animate() {
+  tickPlayback();
   controls.update();
   renderer.render(scene, camera);
 }
