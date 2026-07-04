@@ -1,5 +1,9 @@
 import * as THREE from 'three/webgpu';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { attribute } from 'three/tsl';
+
+const BASE_SIZE = 0.15;      // world size of a point at rest
+const SELECTED_SIZE = 0.26;  // isolated-topic points swell for easier clicking
 
 let scene, camera, renderer, controls;
 let pointsMesh = null;
@@ -217,13 +221,19 @@ function createPoints() {
   updateColors(colorArray);
   geometry.setAttribute('color', new THREE.BufferAttribute(colorArray, 3));
 
+  // Per-point size, so an isolated topic can swell above the rest.
+  const sizeArray = new Float32Array(count);
+  geometry.setAttribute('size', new THREE.BufferAttribute(sizeArray, 1));
+  updateSizes(sizeArray);
+
   const material = new THREE.PointsMaterial({
-    size: 0.15,
+    size: BASE_SIZE,
     vertexColors: true,
     sizeAttenuation: true,
     transparent: true,
     opacity: 0.85,
   });
+  material.sizeNode = attribute('size');
 
   pointsMesh = new THREE.Points(geometry, material);
   scene.add(pointsMesh);
@@ -261,10 +271,26 @@ function updateColors(colorArray) {
   }
 }
 
+function updateSizes(sizeArray) {
+  if (!sizeArray) {
+    if (!pointsMesh) return;
+    sizeArray = pointsMesh.geometry.attributes.size.array;
+  }
+  const count = positions.length;
+  for (let i = 0; i < count; i++) {
+    const docIdx = docOrder[i];
+    const isSelected =
+      selectedTopic !== null && getTopicForDoc(docIdx) === selectedTopic;
+    sizeArray[i] = isSelected ? SELECTED_SIZE : BASE_SIZE;
+  }
+  if (pointsMesh) pointsMesh.geometry.attributes.size.needsUpdate = true;
+}
+
 function onLevelChange(level) {
   currentLevel = level;
   selectedTopic = null; // topic ids are level-specific
   updateColors();
+  updateSizes();
   updateInfo(null);
   updateSliderLabel();
   updateLegend();
@@ -392,6 +418,7 @@ function createUI() {
       selectedTopic = selectedTopic === topicId ? null : topicId;
     }
     updateColors();
+    updateSizes();
     updateLegend();
   });
 
@@ -733,8 +760,17 @@ function onMouseMove(e) {
   raycaster.setFromCamera(mouse, camera);
   const intersects = raycaster.intersectObject(pointsMesh);
 
-  if (intersects.length > 0) {
-    const index = docOrder[intersects[0].index]; // buffer idx -> doc idx
+  // When a topic is isolated, dimmed points aren't clickable — skip past them
+  // to the nearest hit that belongs to the selected topic.
+  let hit = intersects[0];
+  if (selectedTopic !== null) {
+    hit = intersects.find(
+      (it) => getTopicForDoc(docOrder[it.index]) === selectedTopic
+    );
+  }
+
+  if (hit) {
+    const index = docOrder[hit.index]; // buffer idx -> doc idx
     if (hoveredIndex !== index) {
       hoveredIndex = index;
       updateInfo(index);
