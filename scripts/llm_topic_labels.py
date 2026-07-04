@@ -30,6 +30,18 @@ MAX_TITLES = 30
 WORKERS = 8
 
 
+def load_dotenv(path: Path = REPO_ROOT / ".env") -> None:
+    """Minimal .env reader (KEY=value lines); real env vars win."""
+    if not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, _, v = line.partition("=")
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
 def resolve_api() -> tuple[str, str, str]:
     """Return (endpoint, api_key, model)."""
     if os.getenv("OPENROUTER_API_KEY"):
@@ -73,6 +85,7 @@ Reply with ONLY a 2-4 word Title Case label for the cluster. Be specific, never 
 
 
 def main():
+    load_dotenv()
     endpoint, key, model = resolve_api()
 
     levels = json.loads((DATA_DIR / "topic_levels.json").read_text())
