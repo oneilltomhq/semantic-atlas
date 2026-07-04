@@ -28,6 +28,10 @@ let timeMin = 0, timeMax = 1;
 let playback = { active: false, start: 0, durationMs: 20000 };
 // Cinematic camera: elliptical orbit with a slow vertical bob ('r' to toggle).
 let cine = { active: false, theta: 0, a: 30, b: 22, y0: 0, bob: 4, speed: 0.12, last: 0 };
+// Semantic zoom: camera distance picks the hierarchy level (broad far away,
+// fine up close), with hysteresis so the level doesn't flap at boundaries.
+// Isolating a topic pins the level until the selection is cleared.
+let zoom = { ladder: [], thresholds: [24, 14, 8], tier: 0, hysteresis: 0.1, pinned: false };
 
 const NOISE_COLOR = 0x333333;
 
@@ -322,11 +326,43 @@ function computeLabelAnchors(level) {
   });
 }
 
+// Build the zoom ladder (broad -> fine) from whatever levels this dataset
+// has: roughly 10 / 20 / 50 topics, then the leaf level.
+function setupSemanticZoom() {
+  const numeric = topicLevels.level_order.filter(l => l !== 'leaf');
+  const ladder = [];
+  for (const target of [10, 22, 45]) {
+    const lv = pickDefaultLevel(numeric, target);
+    if (lv !== 'leaf' && !ladder.includes(lv)) ladder.push(lv);
+  }
+  ladder.push('leaf');
+  zoom.ladder = ladder;
+  zoom.thresholds = zoom.thresholds.slice(0, ladder.length - 1);
+
+  const d = camera.position.distanceTo(controls.target);
+  zoom.tier = 0;
+  while (zoom.tier < ladder.length - 1 && d < zoom.thresholds[zoom.tier]) zoom.tier++;
+  onLevelChange(ladder[zoom.tier]);
+}
+
+function tickSemanticZoom() {
+  if (zoom.pinned || zoom.ladder.length === 0) return;
+  const d = camera.position.distanceTo(controls.target);
+  const h = zoom.hysteresis;
+  let t = zoom.tier;
+  while (t < zoom.ladder.length - 1 && d < zoom.thresholds[t] * (1 - h)) t++;
+  while (t > 0 && d > zoom.thresholds[t - 1] * (1 + h)) t--;
+  if (t !== zoom.tier) {
+    zoom.tier = t;
+    onLevelChange(zoom.ladder[t]);
+  }
+}
+
 function ensureLabels(level) {
   if (!labelSystem) return;
   const anchors = computeLabelAnchors(level);
   // Broad levels get bigger type; the constant tapers as topics multiply.
-  const baseHeight = 0.5 + 3.0 / Math.sqrt(anchors.length || 1);
+  const baseHeight = 0.35 + 2.2 / Math.sqrt(anchors.length || 1);
   labelSystem.buildLevel(level, anchors, baseHeight);
   labelSystem.setLevel(level);
 }
@@ -334,6 +370,7 @@ function ensureLabels(level) {
 function onLevelChange(level) {
   currentLevel = level;
   selectedTopic = null; // topic ids are level-specific
+  zoom.pinned = false;
   updateColors();
   updateSizes();
   updateInfo(null);
@@ -463,6 +500,9 @@ function createUI() {
       const topicId = Number(row.dataset.topic);
       selectedTopic = selectedTopic === topicId ? null : topicId;
     }
+    // Isolation pins the hierarchy level: semantic zoom stops switching
+    // levels (which would clear the selection) until the user clears it.
+    zoom.pinned = selectedTopic !== null;
     updateColors();
     updateSizes();
     updateLegend();
@@ -889,6 +929,7 @@ function animate() {
   tickPlayback();
   tickCinematic();
   if (!cine.active) controls.update();
+  tickSemanticZoom();
   if (labelSystem) labelSystem.update(camera, renderer.domElement.clientHeight, dt);
   renderer.render(scene, camera);
 }
@@ -899,7 +940,7 @@ async function main() {
   createUI();
   createPoints();
   labelSystem = createLabelSystem(scene);
-  ensureLabels(currentLevel);
+  setupSemanticZoom();
   renderer.setAnimationLoop(animate);
 
   // Debug handle for automated verification (harmless in production).
@@ -907,6 +948,7 @@ async function main() {
     get camera() { return camera; },
     get controls() { return controls; },
     get level() { return currentLevel; },
+    get zoom() { return zoom; },
     setDist(d) { camera.position.setLength(d); controls.update(); },
   };
 }

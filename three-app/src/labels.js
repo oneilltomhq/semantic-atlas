@@ -10,7 +10,7 @@ const PAD = 14;            // canvas padding so the halo doesn't clip
 // Screen-height (px) readability band: below MIN fade out (unreadable),
 // above BIG start fading (you've flown past it; the finer level takes over).
 const READ_MIN_PX = 9, READ_FULL_PX = 16;
-const BIG_FULL_PX = 170, BIG_GONE_PX = 320;
+const BIG_FULL_PX = 90, BIG_GONE_PX = 170;
 
 const FADE_SPEED = 6;      // group crossfade ~0.35s
 const SPRITE_SPEED = 8;    // per-label declutter fade ~0.25s
