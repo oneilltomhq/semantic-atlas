@@ -880,11 +880,16 @@ function tickCinematic() {
   camera.lookAt(0, 0, 0);
 }
 
+let lastFrame = 0;
+
 function animate() {
+  const now = performance.now();
+  const dt = Math.min(0.1, (now - lastFrame) / 1000) || 0.016;
+  lastFrame = now;
   tickPlayback();
   tickCinematic();
   if (!cine.active) controls.update();
-  if (labelSystem) labelSystem.update(camera);
+  if (labelSystem) labelSystem.update(camera, renderer.domElement.clientHeight, dt);
   renderer.render(scene, camera);
 }
 
@@ -896,6 +901,14 @@ async function main() {
   labelSystem = createLabelSystem(scene);
   ensureLabels(currentLevel);
   renderer.setAnimationLoop(animate);
+
+  // Debug handle for automated verification (harmless in production).
+  window.__atlas = {
+    get camera() { return camera; },
+    get controls() { return controls; },
+    get level() { return currentLevel; },
+    setDist(d) { camera.position.setLength(d); controls.update(); },
+  };
 }
 
 main();
