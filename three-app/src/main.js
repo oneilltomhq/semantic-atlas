@@ -245,11 +245,35 @@ function createPoints() {
   scene.add(pointsMesh);
 }
 
-function updateColors(colorArray) {
-  const count = positions.length;
-  if (!colorArray) {
-    colorArray = pointsMesh.geometry.attributes.color.array;
+// Point-color morph: level/mode/selection changes lerp instead of snapping.
+let colorAnim = { active: false, start: 0, duration: 450, from: null, to: null };
+
+function transitionColors(duration = 450) {
+  const attr = pointsMesh.geometry.attributes.color;
+  if (!colorAnim.from) {
+    colorAnim.from = new Float32Array(attr.array.length);
+    colorAnim.to = new Float32Array(attr.array.length);
   }
+  colorAnim.from.set(attr.array); // works mid-animation too: start from what's on screen
+  computeColors(colorAnim.to);
+  colorAnim.start = performance.now();
+  colorAnim.duration = duration;
+  colorAnim.active = true;
+}
+
+function tickColorAnim() {
+  if (!colorAnim.active) return;
+  const t = Math.min(1, (performance.now() - colorAnim.start) / colorAnim.duration);
+  const e = t * t * (3 - 2 * t); // smoothstep
+  const arr = pointsMesh.geometry.attributes.color.array;
+  const { from, to } = colorAnim;
+  for (let i = 0; i < arr.length; i++) arr[i] = from[i] + (to[i] - from[i]) * e;
+  pointsMesh.geometry.attributes.color.needsUpdate = true;
+  if (t >= 1) colorAnim.active = false;
+}
+
+function computeColors(colorArray) {
+  const count = positions.length;
 
   const color = new THREE.Color();
   for (let i = 0; i < count; i++) {
@@ -271,10 +295,16 @@ function updateColors(colorArray) {
     colorArray[i * 3 + 1] = color.g;
     colorArray[i * 3 + 2] = color.b;
   }
+}
 
-  if (pointsMesh) {
-    pointsMesh.geometry.attributes.color.needsUpdate = true;
+function updateColors(colorArray) {
+  if (colorArray) {
+    computeColors(colorArray); // initial buffer fill
+    return;
   }
+  colorAnim.active = false;
+  computeColors(pointsMesh.geometry.attributes.color.array);
+  pointsMesh.geometry.attributes.color.needsUpdate = true;
 }
 
 function updateSizes(sizeArray) {
@@ -371,7 +401,7 @@ function onLevelChange(level) {
   currentLevel = level;
   selectedTopic = null; // topic ids are level-specific
   zoom.pinned = false;
-  updateColors();
+  transitionColors();
   updateSizes();
   updateInfo(null);
   updateSliderLabel();
@@ -384,7 +414,7 @@ function setColorMode(mode) {
   for (const m of ['topic', 'time']) {
     document.getElementById(`mode-${m}`).classList.toggle('active', mode === m);
   }
-  updateColors();
+  transitionColors();
   updateLegend();
 }
 
@@ -503,7 +533,7 @@ function createUI() {
     // Isolation pins the hierarchy level: semantic zoom stops switching
     // levels (which would clear the selection) until the user clears it.
     zoom.pinned = selectedTopic !== null;
-    updateColors();
+    transitionColors(300);
     updateSizes();
     updateLegend();
   });
@@ -930,6 +960,7 @@ function animate() {
   tickCinematic();
   if (!cine.active) controls.update();
   tickSemanticZoom();
+  tickColorAnim();
   if (labelSystem) labelSystem.update(camera, renderer.domElement.clientHeight, dt);
   renderer.render(scene, camera);
 }
