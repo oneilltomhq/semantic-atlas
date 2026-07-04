@@ -1,12 +1,14 @@
 import * as THREE from 'three/webgpu';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { attribute } from 'three/tsl';
+import { createLabelSystem } from './labels.js';
 
 const BASE_SIZE = 0.15;      // world size of a point at rest
 const SELECTED_SIZE = 0.26;  // isolated-topic points swell for easier clicking
 
 let scene, camera, renderer, controls;
 let pointsMesh = null;
+let labelSystem = null;
 let raycaster = new THREE.Raycaster();
 let mouse = new THREE.Vector2();
 let hoveredIndex = -1;
@@ -286,6 +288,49 @@ function updateSizes(sizeArray) {
   if (pointsMesh) pointsMesh.geometry.attributes.size.needsUpdate = true;
 }
 
+// Label anchor per topic: centroid of member points, snapped to the member
+// point nearest the centroid so the anchor never floats in empty space
+// between lobes of a non-convex cluster.
+function computeLabelAnchors(level) {
+  const assign = topicLevels.levels[level];
+  const pos = pointsMesh.geometry.attributes.position.array;
+  const acc = {}; // topicId -> [sumX, sumY, sumZ, n]
+  for (let i = 0; i < docOrder.length; i++) {
+    const t = assign[docOrder[i]];
+    if (t === -1) continue;
+    const s = acc[t] || (acc[t] = [0, 0, 0, 0]);
+    s[0] += pos[i * 3]; s[1] += pos[i * 3 + 1]; s[2] += pos[i * 3 + 2]; s[3]++;
+  }
+
+  const labels = topicLabels[level] || {};
+  return Object.entries(acc).map(([tStr, s]) => {
+    const t = Number(tStr);
+    const cx = s[0] / s[3], cy = s[1] / s[3], cz = s[2] / s[3];
+    let bx = cx, by = cy, bz = cz, bestD = Infinity;
+    for (let i = 0; i < docOrder.length; i++) {
+      if (assign[docOrder[i]] !== t) continue;
+      const dx = pos[i * 3] - cx, dy = pos[i * 3 + 1] - cy, dz = pos[i * 3 + 2] - cz;
+      const d = dx * dx + dy * dy + dz * dz;
+      if (d < bestD) { bestD = d; bx = pos[i * 3]; by = pos[i * 3 + 1]; bz = pos[i * 3 + 2]; }
+    }
+    return {
+      topicId: t,
+      label: labels[t] || `Topic ${t}`,
+      count: s[3],
+      position: new THREE.Vector3(bx, by, bz),
+    };
+  });
+}
+
+function ensureLabels(level) {
+  if (!labelSystem) return;
+  const anchors = computeLabelAnchors(level);
+  // Broad levels get bigger type; the constant tapers as topics multiply.
+  const baseHeight = 0.5 + 3.0 / Math.sqrt(anchors.length || 1);
+  labelSystem.buildLevel(level, anchors, baseHeight);
+  labelSystem.setLevel(level);
+}
+
 function onLevelChange(level) {
   currentLevel = level;
   selectedTopic = null; // topic ids are level-specific
@@ -294,11 +339,12 @@ function onLevelChange(level) {
   updateInfo(null);
   updateSliderLabel();
   updateLegend();
+  ensureLabels(level);
 }
 
 function setColorMode(mode) {
   colorMode = mode;
-  for (const m of ['topic', 'space', 'time']) {
+  for (const m of ['topic', 'time']) {
     document.getElementById(`mode-${m}`).classList.toggle('active', mode === m);
   }
   updateColors();
@@ -838,6 +884,7 @@ function animate() {
   tickPlayback();
   tickCinematic();
   if (!cine.active) controls.update();
+  if (labelSystem) labelSystem.update(camera);
   renderer.render(scene, camera);
 }
 
@@ -846,6 +893,8 @@ async function main() {
   await init();
   createUI();
   createPoints();
+  labelSystem = createLabelSystem(scene);
+  ensureLabels(currentLevel);
   renderer.setAnimationLoop(animate);
 }
 
