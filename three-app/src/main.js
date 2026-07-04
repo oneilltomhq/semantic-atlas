@@ -14,6 +14,7 @@ let topicLevels = null;  // {ids, levels, level_order}
 let topicLabels = null;  // {level: {topicId: label}}
 let currentLevel = 'leaf';
 let colorMode = 'topic'; // 'topic' | 'time'
+let selectedTopic = null; // topic id isolated via legend click, or null
 let docOrder = [];       // buffer index -> doc index, sorted by updated_at
 let docTimes = [];       // doc index -> epoch seconds (0 if unknown)
 let timeMin = 0, timeMax = 1;
@@ -225,6 +226,10 @@ function updateColors(colorArray) {
     } else {
       color.set(getColorForTopic(getTopicForDoc(docIdx)));
     }
+    // Legend selection dims everything outside the chosen topic.
+    if (selectedTopic !== null && getTopicForDoc(docIdx) !== selectedTopic) {
+      color.multiplyScalar(0.12);
+    }
     colorArray[i * 3] = color.r;
     colorArray[i * 3 + 1] = color.g;
     colorArray[i * 3 + 2] = color.b;
@@ -237,6 +242,7 @@ function updateColors(colorArray) {
 
 function onLevelChange(level) {
   currentLevel = level;
+  selectedTopic = null; // topic ids are level-specific
   updateColors();
   updateInfo(null);
   updateSliderLabel();
@@ -324,7 +330,7 @@ function updateLegend() {
     const count = counts[topicId];
     
     html += `
-      <div class="legend-item" data-topic="${topicId}">
+      <div class="legend-item${topicId === selectedTopic ? ' selected' : ''}" data-topic="${topicId}">
         <span class="legend-color" style="background:${colorHex}"></span>
         <span class="legend-label">${label}</span>
         <span class="legend-count">${count}</span>
@@ -351,6 +357,16 @@ function createUI() {
   const legend = document.createElement('div');
   legend.id = 'legend';
   document.body.appendChild(legend);
+
+  // Click a legend row to isolate that topic (click again to clear).
+  legend.addEventListener('click', (e) => {
+    const row = e.target.closest('.legend-item');
+    if (!row || colorMode !== 'topic') return;
+    const topicId = Number(row.dataset.topic);
+    selectedTopic = selectedTopic === topicId ? null : topicId;
+    updateColors();
+    updateLegend();
+  });
 
   // Slider container
   const sliderContainer = document.createElement('div');
@@ -431,7 +447,13 @@ function createUI() {
       gap: 8px;
       padding: 4px 0;
       font-size: 12px;
-      cursor: default;
+      cursor: pointer;
+    }
+    .legend-item.selected {
+      background: rgba(255,255,255,0.15);
+      margin: 0 -8px;
+      padding: 4px 8px;
+      border-radius: 4px;
     }
     .legend-item:hover {
       background: rgba(255,255,255,0.05);
