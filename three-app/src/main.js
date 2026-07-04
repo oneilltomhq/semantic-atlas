@@ -13,7 +13,7 @@ let cards = {};          // id -> {title, card_text, source}
 let topicLevels = null;  // {ids, levels, level_order}
 let topicLabels = null;  // {level: {topicId: label}}
 let currentLevel = 'leaf';
-let colorMode = 'space'; // 'topic' | 'space' | 'time'
+let colorMode = 'topic'; // 'topic' (gamut spatial hues) | 'time'
 let selectedTopic = null; // topic id isolated via legend click, or null
 let spatialColorCache = {}; // level -> {topicId: THREE.Color}, gamut-style hues
 let docOrder = [];       // buffer index -> doc index, sorted by updated_at
@@ -23,15 +23,6 @@ let playback = { active: false, start: 0, durationMs: 20000 };
 // Cinematic camera: elliptical orbit with a slow vertical bob ('r' to toggle).
 let cine = { active: false, theta: 0, a: 30, b: 22, y0: 0, bob: 4, speed: 0.12, last: 0 };
 
-// Color palette (extended for more topics)
-const COLORS = [
-  0x4285f4, 0xea4335, 0xfbbc04, 0x34a853, 0xff6d01,
-  0x46bdc6, 0x7baaf7, 0xf07b72, 0xfcd04f, 0x5bb974,
-  0xffa726, 0x78909c, 0xab47bc, 0x26a69a, 0xec407a,
-  0x8d6e63, 0x5c6bc0, 0x29b6f6, 0x66bb6a, 0xffca28,
-  0xff7043, 0x9575cd, 0x4db6ac, 0xf06292, 0xaed581,
-  0x4dd0e1, 0xba68c8, 0x81c784, 0xffb74d, 0x64b5f6,
-];
 const NOISE_COLOR = 0x333333;
 
 async function loadData() {
@@ -90,11 +81,6 @@ function leafTopicCount() {
 
 function getTopicForDoc(docIndex) {
   return topicLevels.levels[currentLevel][docIndex];
-}
-
-function getColorForTopic(topicId) {
-  if (topicId === -1) return NOISE_COLOR;
-  return COLORS[topicId % COLORS.length];
 }
 
 // Gamut-style spatial colors: hue = azimuth of the topic centroid around the
@@ -256,12 +242,10 @@ function updateColors(colorArray) {
       // Undated docs render grey rather than masquerading as the oldest.
       if (docTimes[docIdx] > 0) getColorForTime(docTimes[docIdx], color);
       else color.set(NOISE_COLOR);
-    } else if (colorMode === 'space') {
+    } else {
       const spatial = getSpatialColors()[getTopicForDoc(docIdx)];
       if (spatial) color.copy(spatial);
       else color.set(NOISE_COLOR);
-    } else {
-      color.set(getColorForTopic(getTopicForDoc(docIdx)));
     }
     // Legend selection dims everything outside the chosen topic.
     if (selectedTopic !== null && getTopicForDoc(docIdx) !== selectedTopic) {
@@ -317,9 +301,7 @@ function tickPlayback() {
 }
 
 function updateSliderLabel() {
-  const topicCount = getTopicCount();
-  const levelLabel = currentLevel === 'leaf' ? 'Max Detail' : `${currentLevel} Topics`;
-  document.getElementById('slider-label').textContent = `${levelLabel} (${topicCount} visible)`;
+  document.getElementById('slider-label').textContent = `${getTopicCount()} topics`;
 }
 
 function getTopicCounts() {
@@ -352,7 +334,7 @@ function updateLegend() {
 
   const counts = getTopicCounts();
   const labels = topicLabels[currentLevel] || {};
-  const spatial = colorMode === 'space' ? getSpatialColors() : null;
+  const spatial = getSpatialColors();
 
   // Sort topics by count (descending), noise last
   const topics = Object.keys(counts)
@@ -360,12 +342,12 @@ function updateLegend() {
     .filter(t => t !== -1)
     .sort((a, b) => counts[b] - counts[a]);
 
-  let html = '<div class="legend-title">Topics</div>';
+  const clear = selectedTopic !== null
+    ? '<button id="legend-clear" title="Clear selection">&times;</button>' : '';
+  let html = `<div class="legend-title"><span>Topics · ${topics.length}</span>${clear}</div>`;
 
   topics.forEach(topicId => {
-    const colorHex = spatial
-      ? '#' + (spatial[topicId]?.getHexString() ?? '333333')
-      : '#' + getColorForTopic(topicId).toString(16).padStart(6, '0');
+    const colorHex = '#' + (spatial[topicId]?.getHexString() ?? '333333');
     const label = labels[topicId] || `Topic ${topicId}`;
     const count = counts[topicId];
     
@@ -396,14 +378,19 @@ function createUI() {
   // Legend panel
   const legend = document.createElement('div');
   legend.id = 'legend';
+  legend.className = 'panel';
   document.body.appendChild(legend);
 
-  // Click a legend row to isolate that topic (click again to clear).
+  // Click a legend row to isolate that topic (click again or × to clear).
   legend.addEventListener('click', (e) => {
-    const row = e.target.closest('.legend-item');
-    if (!row || colorMode === 'time') return;
-    const topicId = Number(row.dataset.topic);
-    selectedTopic = selectedTopic === topicId ? null : topicId;
+    if (e.target.id === 'legend-clear') {
+      selectedTopic = null;
+    } else {
+      const row = e.target.closest('.legend-item');
+      if (!row || colorMode === 'time') return;
+      const topicId = Number(row.dataset.topic);
+      selectedTopic = selectedTopic === topicId ? null : topicId;
+    }
     updateColors();
     updateLegend();
   });
@@ -411,32 +398,37 @@ function createUI() {
   // Slider container
   const sliderContainer = document.createElement('div');
   sliderContainer.id = 'slider-container';
+  sliderContainer.className = 'panel';
   // Slider index is reversed (right = more detail), so the initial value must be
   // mirrored too. broadLevel is the coarsest level; the detailed end is the leaf count.
   const broadLevel = topicLevels.level_order[topicLevels.level_order.length - 1];
   const initialIdx = topicLevels.level_order.length - 1
     - topicLevels.level_order.indexOf(currentLevel);
   sliderContainer.innerHTML = `
-    <div id="slider-label">${currentLevel === 'leaf' ? 'Max Detail' : currentLevel + ' Topics'}</div>
-    <input type="range" id="level-slider" min="0" max="${topicLevels.level_order.length - 1}" value="${initialIdx}" />
-    <div id="slider-range">
-      <span>Broad (${broadLevel})</span>
-      <span>Detailed (${leafTopicCount()})</span>
-    </div>
-    <div id="mode-row">
+    <div id="bar-row">
       <span class="mode-group">
-        <button id="mode-topic" class="mode-btn">Topic</button><button id="mode-space" class="mode-btn active">Space</button><button id="mode-time" class="mode-btn">Time</button>
+        <button id="mode-topic" class="mode-btn active">Topic</button><button id="mode-time" class="mode-btn">Time</button>
       </span>
-      <button id="play-btn" class="mode-btn">&#9654; Replay history</button>
+      <div id="slider-block">
+        <input type="range" id="level-slider" min="0" max="${topicLevels.level_order.length - 1}" value="${initialIdx}" />
+        <div id="slider-range">
+          <span>${broadLevel} broad</span>
+          <span id="slider-label"></span>
+          <span>${leafTopicCount()} fine</span>
+        </div>
+      </div>
+      <button id="play-btn" class="mode-btn" title="Replay conversations in chronological order">&#9654; Replay</button>
+      <button id="orbit-btn" class="mode-btn" title="Cinematic orbit (R)">&#10227; Orbit</button>
       <span id="play-date"></span>
     </div>
   `;
   document.body.appendChild(sliderContainer);
 
   document.getElementById('mode-topic').addEventListener('click', () => setColorMode('topic'));
-  document.getElementById('mode-space').addEventListener('click', () => setColorMode('space'));
   document.getElementById('mode-time').addEventListener('click', () => setColorMode('time'));
   document.getElementById('play-btn').addEventListener('click', startPlayback);
+  document.getElementById('orbit-btn').addEventListener('click', () =>
+    cine.active ? stopCinematic() : startCinematic());
 
   const slider = document.getElementById('level-slider');
   slider.addEventListener('input', (e) => {
@@ -445,43 +437,78 @@ function createUI() {
     onLevelChange(level);
   });
 
-  // Info panel
+  // Info panel: stable header + a fixed hover slot so nothing jumps around.
   const info = document.createElement('div');
   info.id = 'info';
-  info.innerHTML = `<h2>Conversation Explorer</h2><p>${positions.length.toLocaleString()} AI conversations</p><p>Drag slider to change topic granularity</p>`;
+  info.className = 'panel';
+  const dated = docTimes.filter(t => t > 0);
+  const range = dated.length
+    ? `${fmtDate(Math.min(...dated))} – ${fmtDate(Math.max(...dated))}` : '';
+  info.innerHTML = `
+    <h2>Semantic Atlas</h2>
+    <p class="sub">${positions.length.toLocaleString()} AI conversations${range ? ' · ' + range : ''}</p>
+    <div id="hover-slot"><p class="hint">Hover a point to preview · click for detail</p></div>
+  `;
   document.body.appendChild(info);
 
   // Detail panel
   const detail = document.createElement('div');
   detail.id = 'detail';
+  detail.className = 'panel';
   detail.style.display = 'none';
   document.body.appendChild(detail);
 
   // Add styles
   const style = document.createElement('style');
   style.textContent = `
-    #legend {
+    :root {
+      --panel-bg: rgba(13, 15, 22, 0.82);
+      --panel-border: 1px solid rgba(255,255,255,0.08);
+      --text-dim: rgba(255,255,255,0.55);
+      --text-faint: rgba(255,255,255,0.35);
+    }
+    .panel {
       position: fixed;
+      background: var(--panel-bg);
+      border: var(--panel-border);
+      backdrop-filter: blur(14px);
+      border-radius: 12px;
+      color: #fff;
+      font-family: system-ui, sans-serif;
+      z-index: 100;
+    }
+    #legend {
       top: 20px;
       right: 20px;
-      background: rgba(0,0,0,0.85);
-      padding: 12px 16px;
-      border-radius: 8px;
-      color: white;
-      font-family: system-ui, sans-serif;
-      max-height: 70vh;
+      padding: 14px 16px;
+      max-height: 72vh;
       overflow-y: auto;
-      z-index: 100;
-      min-width: 180px;
-      max-width: 250px;
+      min-width: 200px;
+      max-width: 260px;
     }
     .legend-title {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
       font-weight: 600;
-      font-size: 13px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-dim);
       margin-bottom: 10px;
       padding-bottom: 8px;
-      border-bottom: 1px solid rgba(255,255,255,0.2);
+      border-bottom: var(--panel-border);
     }
+    #legend-clear {
+      background: none;
+      border: none;
+      color: var(--text-dim);
+      font-size: 16px;
+      line-height: 1;
+      cursor: pointer;
+      padding: 0 2px;
+    }
+    #legend-clear:hover { color: #fff; }
     .legend-item {
       display: flex;
       align-items: center;
@@ -520,59 +547,49 @@ function createUI() {
       font-size: 11px;
     }
     #slider-container {
-      position: fixed;
       bottom: 20px;
       left: 50%;
       transform: translateX(-50%);
-      background: rgba(0,0,0,0.8);
-      padding: 15px 25px;
-      border-radius: 12px;
-      color: white;
-      font-family: system-ui, sans-serif;
-      z-index: 100;
-      min-width: 300px;
+      padding: 12px 18px;
     }
-    #slider-label {
-      text-align: center;
-      margin-bottom: 10px;
-      font-size: 14px;
-      font-weight: 500;
+    #bar-row {
+      display: flex;
+      align-items: center;
+      gap: 14px;
     }
+    #slider-block { width: 240px; }
     #level-slider {
       width: 100%;
       cursor: pointer;
+      accent-color: #7baaf7;
     }
     #slider-range {
       display: flex;
       justify-content: space-between;
-      font-size: 11px;
-      opacity: 0.6;
-      margin-top: 5px;
+      font-size: 10px;
+      color: var(--text-faint);
+      margin-top: 3px;
     }
-    #mode-row {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      margin-top: 12px;
-      justify-content: center;
-    }
+    #slider-label { color: var(--text-dim); font-weight: 600; }
     .mode-btn {
-      background: rgba(255,255,255,0.1);
-      border: 1px solid rgba(255,255,255,0.2);
-      color: white;
+      background: rgba(255,255,255,0.06);
+      border: var(--panel-border);
+      color: rgba(255,255,255,0.85);
       font-size: 12px;
-      padding: 4px 12px;
+      padding: 5px 12px;
       cursor: pointer;
+      border-radius: 7px;
+      white-space: nowrap;
     }
-    .mode-btn:hover { background: rgba(255,255,255,0.2); }
-    .mode-btn.active { background: rgba(255,255,255,0.3); }
-    .mode-group .mode-btn:first-child { border-radius: 5px 0 0 5px; border-right: none; }
-    .mode-group .mode-btn:last-child { border-radius: 0 5px 5px 0; }
-    #play-btn { border-radius: 5px; }
+    .mode-btn:hover { background: rgba(255,255,255,0.16); }
+    .mode-btn.active { background: rgba(123,170,247,0.28); border-color: rgba(123,170,247,0.5); }
+    .mode-group { display: inline-flex; }
+    .mode-group .mode-btn:first-child { border-radius: 7px 0 0 7px; border-right: none; }
+    .mode-group .mode-btn:last-child { border-radius: 0 7px 7px 0; }
     #play-date {
       font-size: 12px;
-      min-width: 70px;
-      opacity: 0.8;
+      min-width: 66px;
+      color: var(--text-dim);
       font-variant-numeric: tabular-nums;
     }
     .time-gradient {
@@ -587,47 +604,54 @@ function createUI() {
       opacity: 0.6;
     }
     #info {
-      position: fixed;
       top: 20px;
       left: 20px;
-      background: rgba(0,0,0,0.8);
-      padding: 15px 20px;
-      border-radius: 8px;
-      color: white;
-      font-family: system-ui, sans-serif;
-      max-width: 350px;
-      z-index: 100;
+      padding: 14px 18px;
+      width: 320px;
     }
     #info h2 {
-      margin: 0 0 8px 0;
-      font-size: 16px;
-      font-weight: 600;
+      margin: 0;
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: 0.01em;
     }
-    #info p {
-      margin: 4px 0;
+    #info .sub {
+      margin: 3px 0 0;
+      font-size: 12px;
+      color: var(--text-dim);
+    }
+    #hover-slot {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: var(--panel-border);
+      min-height: 34px;
+    }
+    #hover-slot p { margin: 0; }
+    #hover-slot .hint { font-size: 12px; color: var(--text-faint); }
+    #hover-slot .hover-title {
       font-size: 13px;
-      opacity: 0.8;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
     }
-    #info .topic-label {
-      display: inline-block;
-      background: rgba(255,255,255,0.15);
-      padding: 2px 8px;
-      border-radius: 4px;
+    #hover-slot .hover-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
       margin-top: 4px;
+      font-size: 11px;
+      color: var(--text-dim);
     }
     #detail {
-      position: fixed;
-      top: 20px;
-      right: 20px;
-      background: rgba(0,0,0,0.9);
-      padding: 20px;
-      border-radius: 8px;
-      color: white;
-      font-family: system-ui, sans-serif;
-      max-width: 400px;
-      max-height: 60vh;
+      top: 176px;
+      left: 20px;
+      padding: 16px 18px;
+      width: 320px;
+      max-height: calc(100vh - 240px);
       overflow-y: auto;
-      z-index: 100;
     }
     #detail h3 {
       margin: 0 0 10px 0;
@@ -665,28 +689,22 @@ function createUI() {
 }
 
 function updateInfo(index) {
-  const info = document.getElementById('info');
-  
+  const slot = document.getElementById('hover-slot');
+
   if (index === null || index === -1) {
-    const topicCount = getTopicCount();
-    info.innerHTML = `
-      <h2>Conversation Explorer</h2>
-      <p>${positions.length.toLocaleString()} AI conversations • ${topicCount} topics</p>
-      <p>Hover over points to explore</p>
-    `;
+    slot.innerHTML = '<p class="hint">Hover a point to preview · click for detail</p>';
     return;
   }
 
   const id = topicLevels.ids[index];
   const card = cards[id];
   const topic = getTopicForDoc(index);
-  const topicLabel = getLabelForTopic(topic);
+  const swatch = getSpatialColors()[topic];
+  const dot = swatch ? `<span class="legend-color" style="background:#${swatch.getHexString()}"></span>` : '';
 
-  info.innerHTML = `
-    <h2>${card?.title || 'Untitled'}</h2>
-    <p>${card?.source || 'Unknown source'}</p>
-    <p><span class="topic-label">${topicLabel}</span></p>
-    <p style="margin-top:8px;opacity:0.5;font-size:11px">Click for details</p>
+  slot.innerHTML = `
+    <p class="hover-title">${card?.title || 'Untitled'}</p>
+    <p class="hover-meta">${dot}${getLabelForTopic(topic)} · ${card?.source || '?'}${docTimes[index] > 0 ? ' · ' + fmtDate(docTimes[index]) : ''}</p>
   `;
 }
 
