@@ -83,12 +83,6 @@ function pickDefaultLevel(levelOrder, target) {
     Math.abs(b - target) < Math.abs(a - target) ? b : a));
 }
 
-function leafTopicCount() {
-  const topics = new Set(topicLevels.levels.leaf);
-  topics.delete(-1);
-  return topics.size;
-}
-
 function getTopicForDoc(docIndex) {
   return topicLevels.levels[currentLevel][docIndex];
 }
@@ -404,9 +398,10 @@ function onLevelChange(level) {
   transitionColors();
   updateSizes();
   updateInfo(null);
-  updateSliderLabel();
+  updateLevelIndicator();
   updateLegend();
   ensureLabels(level);
+  if (labelSystem) labelSystem.setHighlight(null);
 }
 
 function setColorMode(mode) {
@@ -439,8 +434,8 @@ function tickPlayback() {
   }
 }
 
-function updateSliderLabel() {
-  document.getElementById('slider-label').textContent = `${getTopicCount()} topics`;
+function updateLevelIndicator() {
+  document.getElementById('level-indicator').textContent = `${getTopicCount()} topics`;
 }
 
 function getTopicCounts() {
@@ -456,17 +451,23 @@ function fmtDate(epoch) {
   return new Date(epoch * 1000).toLocaleDateString(undefined, { month: 'short', year: 'numeric' });
 }
 
+// The legend is demoted: in-scene labels are the primary way to read the
+// map, so it collapses to its header by default. It stays as the
+// topic-isolation affordance — expand it via the header.
 function updateLegend() {
   const legend = document.getElementById('legend');
+  const chevron = `<span class="legend-chevron">${legend.classList.contains('collapsed') ? '&#9656;' : '&#9662;'}</span>`;
 
   if (colorMode === 'time') {
     const stops = TIME_STOPS.map(c => '#' + c.getHexString()).join(', ');
     const undated = docTimes.filter(t => !(t > 0)).length;
     legend.innerHTML = `
-      <div class="legend-title">Recency</div>
-      <div class="time-gradient" style="background:linear-gradient(to right, ${stops})"></div>
-      <div class="time-range"><span>${fmtDate(timeMin)}</span><span>${fmtDate(timeMax)}</span></div>
-      ${undated ? `<div class="time-range" style="margin-top:6px"><span style="color:#888">■ undated</span><span>${undated.toLocaleString()}</span></div>` : ''}
+      <div class="legend-title"><span>${chevron}Recency</span></div>
+      <div id="legend-body">
+        <div class="time-gradient" style="background:linear-gradient(to right, ${stops})"></div>
+        <div class="time-range"><span>${fmtDate(timeMin)}</span><span>${fmtDate(timeMax)}</span></div>
+        ${undated ? `<div class="time-range" style="margin-top:6px"><span style="color:#888">■ undated</span><span>${undated.toLocaleString()}</span></div>` : ''}
+      </div>
     `;
     return;
   }
@@ -483,7 +484,8 @@ function updateLegend() {
 
   const clear = selectedTopic !== null
     ? '<button id="legend-clear" title="Clear selection">&times;</button>' : '';
-  let html = `<div class="legend-title"><span>Topics · ${topics.length}</span>${clear}</div>`;
+  let html = `<div class="legend-title"><span>${chevron}Topics · ${topics.length}</span>${clear}</div>`;
+  html += '<div id="legend-body">';
 
   topics.forEach(topicId => {
     const colorHex = '#' + (spatial[topicId]?.getHexString() ?? '333333');
@@ -509,21 +511,27 @@ function updateLegend() {
       </div>
     `;
   }
-  
+
+  html += '</div>';
   legend.innerHTML = html;
 }
 
 function createUI() {
-  // Legend panel
+  // Legend panel — collapsed by default; the in-scene labels carry the map.
   const legend = document.createElement('div');
   legend.id = 'legend';
-  legend.className = 'panel';
+  legend.className = 'panel collapsed';
   document.body.appendChild(legend);
 
-  // Click a legend row to isolate that topic (click again or × to clear).
+  // Header click expands/collapses; row click isolates a topic
+  // (click again or × to clear).
   legend.addEventListener('click', (e) => {
     if (e.target.id === 'legend-clear') {
       selectedTopic = null;
+    } else if (e.target.closest('.legend-title')) {
+      legend.classList.toggle('collapsed');
+      updateLegend();
+      return;
     } else {
       const row = e.target.closest('.legend-item');
       if (!row || colorMode === 'time') return;
@@ -533,52 +541,35 @@ function createUI() {
     // Isolation pins the hierarchy level: semantic zoom stops switching
     // levels (which would clear the selection) until the user clears it.
     zoom.pinned = selectedTopic !== null;
+    labelSystem.setHighlight(selectedTopic);
     transitionColors(300);
     updateSizes();
     updateLegend();
   });
 
-  // Slider container
-  const sliderContainer = document.createElement('div');
-  sliderContainer.id = 'slider-container';
-  sliderContainer.className = 'panel';
-  // Slider index is reversed (right = more detail), so the initial value must be
-  // mirrored too. broadLevel is the coarsest level; the detailed end is the leaf count.
-  const broadLevel = topicLevels.level_order[topicLevels.level_order.length - 1];
-  const initialIdx = topicLevels.level_order.length - 1
-    - topicLevels.level_order.indexOf(currentLevel);
-  sliderContainer.innerHTML = `
+  // Control bar. No granularity slider: semantic zoom picks the level from
+  // camera distance; a small indicator reports where you are.
+  const controlBar = document.createElement('div');
+  controlBar.id = 'control-bar';
+  controlBar.className = 'panel';
+  controlBar.innerHTML = `
     <div id="bar-row">
       <span class="mode-group">
         <button id="mode-topic" class="mode-btn active">Topic</button><button id="mode-time" class="mode-btn">Time</button>
       </span>
-      <div id="slider-block">
-        <input type="range" id="level-slider" min="0" max="${topicLevels.level_order.length - 1}" value="${initialIdx}" />
-        <div id="slider-range">
-          <span>${broadLevel} broad</span>
-          <span id="slider-label"></span>
-          <span>${leafTopicCount()} fine</span>
-        </div>
-      </div>
+      <span id="level-indicator" title="Zoom in for finer topics, out for broader ones"></span>
       <button id="play-btn" class="mode-btn" title="Replay conversations in chronological order">&#9654; Replay</button>
       <button id="orbit-btn" class="mode-btn" title="Cinematic orbit (R)">&#10227; Orbit</button>
       <span id="play-date"></span>
     </div>
   `;
-  document.body.appendChild(sliderContainer);
+  document.body.appendChild(controlBar);
 
   document.getElementById('mode-topic').addEventListener('click', () => setColorMode('topic'));
   document.getElementById('mode-time').addEventListener('click', () => setColorMode('time'));
   document.getElementById('play-btn').addEventListener('click', startPlayback);
   document.getElementById('orbit-btn').addEventListener('click', () =>
     cine.active ? stopCinematic() : startCinematic());
-
-  const slider = document.getElementById('level-slider');
-  slider.addEventListener('input', (e) => {
-    const idx = parseInt(e.target.value);
-    const level = topicLevels.level_order[topicLevels.level_order.length - 1 - idx]; // Reverse so right = more detail
-    onLevelChange(level);
-  });
 
   // Info panel: stable header + a fixed hover slot so nothing jumps around.
   const info = document.createElement('div');
@@ -641,7 +632,27 @@ function createUI() {
       margin-bottom: 10px;
       padding-bottom: 8px;
       border-bottom: var(--panel-border);
+      cursor: pointer;
+      user-select: none;
     }
+    .legend-title:hover { color: #fff; }
+    .legend-chevron {
+      display: inline-block;
+      width: 14px;
+      color: var(--text-faint);
+    }
+    #legend.collapsed {
+      min-width: 0;
+      max-width: none;
+      padding: 10px 14px;
+    }
+    #legend.collapsed .legend-title {
+      margin-bottom: 0;
+      padding-bottom: 0;
+      border-bottom: none;
+    }
+    #legend.collapsed #legend-body { display: none; }
+    #legend.collapsed #legend-clear { margin-left: 10px; }
     #legend-clear {
       background: none;
       border: none;
@@ -689,7 +700,7 @@ function createUI() {
       opacity: 0.5;
       font-size: 11px;
     }
-    #slider-container {
+    #control-bar {
       bottom: 20px;
       left: 50%;
       transform: translateX(-50%);
@@ -700,20 +711,15 @@ function createUI() {
       align-items: center;
       gap: 14px;
     }
-    #slider-block { width: 240px; }
-    #level-slider {
-      width: 100%;
-      cursor: pointer;
-      accent-color: #7baaf7;
+    #level-indicator {
+      min-width: 72px;
+      text-align: center;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-dim);
+      font-variant-numeric: tabular-nums;
+      cursor: default;
     }
-    #slider-range {
-      display: flex;
-      justify-content: space-between;
-      font-size: 10px;
-      color: var(--text-faint);
-      margin-top: 3px;
-    }
-    #slider-label { color: var(--text-dim); font-weight: 600; }
     .mode-btn {
       background: rgba(255,255,255,0.06);
       border: var(--panel-border);
@@ -827,7 +833,7 @@ function createUI() {
   `;
   document.head.appendChild(style);
 
-  updateSliderLabel();
+  updateLevelIndicator();
   updateLegend();
 }
 
@@ -980,6 +986,7 @@ async function main() {
     get controls() { return controls; },
     get level() { return currentLevel; },
     get zoom() { return zoom; },
+    get labels() { return labelSystem; },
     setDist(d) { camera.position.setLength(d); controls.update(); },
   };
 }

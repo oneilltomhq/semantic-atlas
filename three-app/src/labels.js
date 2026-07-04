@@ -7,10 +7,12 @@ const MAX_CHARS = 26;      // longer labels truncate with an ellipsis
 const FONT_PX = 46;        // texture resolution; world size is set via scale
 const PAD = 14;            // canvas padding so the halo doesn't clip
 
-// Screen-height (px) readability band: below MIN fade out (unreadable),
-// above BIG start fading (you've flown past it; the finer level takes over).
+// Screen-height readability band: below MIN px fade out (unreadable); above
+// a fraction of the viewport start fading (you've flown past it; the finer
+// level takes over). The upper band is relative so small windows don't fill
+// with billboard-sized text.
 const READ_MIN_PX = 9, READ_FULL_PX = 16;
-const BIG_FULL_PX = 90, BIG_GONE_PX = 170;
+const BIG_FULL_VH = 0.085, BIG_GONE_VH = 0.16;
 
 const FADE_SPEED = 6;      // group crossfade ~0.35s
 const SPRITE_SPEED = 8;    // per-label declutter fade ~0.25s
@@ -55,6 +57,7 @@ function makeLabelTexture(text) {
 export function createLabelSystem(scene) {
   const groups = {};        // level -> THREE.Group of sprites
   let currentLevel = null;
+  let highlight = null;     // isolated topic id: its label stays, others dim
   const _v = new THREE.Vector3();
 
   // anchors: [{topicId, label, count, position: THREE.Vector3}]
@@ -116,7 +119,7 @@ export function createLabelSystem(scene) {
       const hPx = (s.scale.y / (2 * tanHalfFov * dist)) * viewportH;
 
       let vis = smoothstep(READ_MIN_PX, READ_FULL_PX, hPx)
-        * (1 - smoothstep(BIG_FULL_PX, BIG_GONE_PX, hPx));
+        * (1 - smoothstep(BIG_FULL_VH * viewportH, BIG_GONE_VH * viewportH, hPx));
       if (vis <= 0.01) { u.target = 0; continue; }
 
       _v.copy(s.position).project(camera);
@@ -128,14 +131,18 @@ export function createLabelSystem(scene) {
     }
 
     // Priority: bigger topics keep their spot; overlapping smaller ones fade.
-    candidates.sort((a, b) => b.u.count - a.u.count);
+    // An isolated topic's label always wins its spot.
+    const prio = c => c.u.topicId === highlight ? Infinity : c.u.count;
+    candidates.sort((a, b) => prio(b) - prio(a));
     const kept = [];
     for (const c of candidates) {
       const clash = kept.some(k =>
         Math.abs(c.cx - k.cx) < (c.w + k.w) / 2 &&
         Math.abs(c.cy - k.cy) < (c.h + k.h) / 2);
       if (clash) { c.u.target = 0; continue; }
-      c.u.target = c.vis;
+      // With an isolation active, other labels recede to a whisper.
+      c.u.target = highlight !== null && c.u.topicId !== highlight
+        ? c.vis * 0.18 : c.vis;
       kept.push(c);
     }
   }
@@ -159,5 +166,9 @@ export function createLabelSystem(scene) {
     }
   }
 
-  return { buildLevel, setLevel, update, groups };
+  function setHighlight(topicId) {
+    highlight = topicId;
+  }
+
+  return { buildLevel, setLevel, setHighlight, update, groups };
 }
