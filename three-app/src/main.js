@@ -18,6 +18,8 @@ let docOrder = [];       // buffer index -> doc index, sorted by updated_at
 let docTimes = [];       // doc index -> epoch seconds (0 if unknown)
 let timeMin = 0, timeMax = 1;
 let playback = { active: false, start: 0, durationMs: 20000 };
+// Cinematic camera: elliptical orbit with a slow vertical bob ('r' to toggle).
+let cine = { active: false, theta: 0, a: 30, b: 22, y0: 0, bob: 4, speed: 0.12, last: 0 };
 
 // Color palette (extended for more topics)
 const COLORS = [
@@ -139,10 +141,11 @@ async function init() {
   renderer.domElement.addEventListener('click', onClick);
   window.addEventListener('keydown', (e) => {
     if (e.key === 'r' && !e.metaKey && !e.ctrlKey) {
-      controls.autoRotate = !controls.autoRotate;
-      controls.autoRotateSpeed = 0.6;
+      cine.active ? stopCinematic() : startCinematic();
     }
   });
+  // Grabbing the mouse hands the camera back to the user.
+  renderer.domElement.addEventListener('pointerdown', stopCinematic);
 
   // Adjust raycaster for points
   raycaster.params.Points.threshold = 0.3;
@@ -673,9 +676,47 @@ function onResize() {
   renderer.setSize(window.innerWidth, window.innerHeight);
 }
 
+function startCinematic() {
+  // Enter the ellipse from wherever the camera is now: match the current
+  // azimuth and radius so there's no visible jump.
+  const r = Math.hypot(camera.position.x, camera.position.z);
+  cine.theta = Math.atan2(camera.position.z / 0.78, camera.position.x / 1.12);
+  cine.a = r * 1.12;
+  cine.b = r * 0.78;
+  cine.y0 = camera.position.y;
+  cine.bob = Math.max(2, r * 0.12);
+  cine.last = performance.now();
+  cine.active = true;
+  controls.enabled = false;
+}
+
+function stopCinematic() {
+  if (!cine.active) return;
+  cine.active = false;
+  controls.enabled = true;
+  // Resync OrbitControls to the camera's new position.
+  controls.target.set(0, 0, 0);
+  controls.update();
+}
+
+function tickCinematic() {
+  if (!cine.active) return;
+  const now = performance.now();
+  const dt = Math.min(0.1, (now - cine.last) / 1000);
+  cine.last = now;
+  cine.theta += cine.speed * dt; // 0.12 rad/s ≈ 1 lap / 52s
+  camera.position.set(
+    cine.a * Math.cos(cine.theta),
+    cine.y0 + cine.bob * Math.sin(cine.theta * 0.5),
+    cine.b * Math.sin(cine.theta)
+  );
+  camera.lookAt(0, 0, 0);
+}
+
 function animate() {
   tickPlayback();
-  controls.update();
+  tickCinematic();
+  if (!cine.active) controls.update();
   renderer.render(scene, camera);
 }
 
