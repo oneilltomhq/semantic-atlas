@@ -1,10 +1,11 @@
 import * as THREE from 'three/webgpu';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { attribute } from 'three/tsl';
+import { attribute, uniform } from 'three/tsl';
 import { createLabelSystem } from './labels.js';
 
 const BASE_SIZE = 0.15;      // world size of a point at rest
 const SELECTED_SIZE = 0.26;  // isolated-topic points swell for easier clicking
+const HOME_DIST = 30;        // root framing distance
 
 let scene, camera, renderer, controls;
 let pointsMesh = null;
@@ -32,8 +33,18 @@ let cine = { active: false, theta: 0, a: 30, b: 22, y0: 0, bob: 4, speed: 0.12, 
 // fine up close), with hysteresis so the level doesn't flap at boundaries.
 // Isolating a topic pins the level until the selection is cleared.
 let zoom = { ladder: [], thresholds: [24, 14, 8], tier: 0, hysteresis: 0.1, pinned: false };
+// Click-drill navigation: each crumb is a topic the user drilled into,
+// with the camera framing that showed it. Empty = root ("All").
+let crumbs = [];
+let hoverTopic = null;   // topic under the cursor via its label rect
+// Eased, interruption-safe camera fly (label click / breadcrumb).
+let fly = { active: false, t0: 0, dur: 1000, fromPos: null, toPos: null,
+            fromTarget: null, toTarget: null, pendingTier: null };
+let uPointBoost;         // points swell as the camera closes in
+let dragOrigin = { x: 0, y: 0 }; // suppress click-drill after a drag
 
 const NOISE_COLOR = 0x333333;
+const WHITE = new THREE.Color(0xffffff);
 
 async function loadData() {
   const [posRes, levelsRes, labelsRes, cardsRes] = await Promise.all([
@@ -156,20 +167,33 @@ async function init() {
 
   await renderer.init();
 
+  // Free controls are demoted: damped, slow, distance-clamped around the
+  // current framing. Click-drill (labels/breadcrumb) is the intended path.
   controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
-  controls.dampingFactor = 0.05;
+  controls.dampingFactor = 0.08;
+  controls.rotateSpeed = 0.55;
+  controls.zoomSpeed = 0.5;
+  controls.panSpeed = 0.5;
+  controls.minDistance = 6;
+  controls.maxDistance = 60;
 
   window.addEventListener('resize', onResize);
   renderer.domElement.addEventListener('mousemove', onMouseMove);
   renderer.domElement.addEventListener('click', onClick);
+  renderer.domElement.addEventListener('dblclick', onDblClick);
   window.addEventListener('keydown', (e) => {
     if (e.key === 'r' && !e.metaKey && !e.ctrlKey) {
       cine.active ? stopCinematic() : startCinematic();
     }
+    if (e.key === 'Escape') onEscape();
   });
   // Grabbing the mouse hands the camera back to the user.
-  renderer.domElement.addEventListener('pointerdown', stopCinematic);
+  renderer.domElement.addEventListener('pointerdown', (e) => {
+    stopCinematic();
+    cancelFly();
+    dragOrigin.x = e.clientX; dragOrigin.y = e.clientY;
+  });
 
   // Adjust raycaster for points
   raycaster.params.Points.threshold = 0.3;
@@ -233,7 +257,10 @@ function createPoints() {
     transparent: true,
     opacity: 0.85,
   });
-  material.sizeNode = attribute('size');
+  // Per-point size, times a camera-proximity boost so cluster interiors
+  // don't feel like dust when you fly inside.
+  uPointBoost = uniform(1);
+  material.sizeNode = attribute('size').mul(uPointBoost);
 
   pointsMesh = new THREE.Points(geometry, material);
   scene.add(pointsMesh);
@@ -284,6 +311,11 @@ function computeColors(colorArray) {
     // Legend selection dims everything outside the chosen topic.
     if (selectedTopic !== null && getTopicForDoc(docIdx) !== selectedTopic) {
       color.multiplyScalar(0.12);
+    }
+    // Label hover: members glow toward white, the rest recede.
+    if (hoverTopic !== null) {
+      if (getTopicForDoc(docIdx) === hoverTopic) color.lerp(WHITE, 0.35);
+      else color.multiplyScalar(0.45);
     }
     colorArray[i * 3] = color.r;
     colorArray[i * 3 + 1] = color.g;
@@ -370,8 +402,17 @@ function setupSemanticZoom() {
 }
 
 function tickSemanticZoom() {
-  if (zoom.pinned || zoom.ladder.length === 0) return;
+  if (zoom.pinned || fly.active || zoom.ladder.length === 0) return;
   const d = camera.position.distanceTo(controls.target);
+
+  // While drilled, distance zoom is only a fallback: wheeling well past the
+  // drilled framing pops one breadcrumb (the drill path drives the level).
+  if (crumbs.length > 0) {
+    const top = crumbs[crumbs.length - 1];
+    if (d > top.dist * 1.9) navigateToCrumb(crumbs.length - 2);
+    return;
+  }
+
   const h = zoom.hysteresis;
   let t = zoom.tier;
   while (t < zoom.ladder.length - 1 && d < zoom.thresholds[t] * (1 - h)) t++;
@@ -387,7 +428,9 @@ function ensureLabels(level) {
   const anchors = computeLabelAnchors(level);
   // Broad levels get bigger type; the constant tapers as topics multiply.
   const baseHeight = 0.35 + 2.2 / Math.sqrt(anchors.length || 1);
-  labelSystem.buildLevel(level, anchors, baseHeight);
+  labelSystem.buildLevel(level, anchors, baseHeight, {
+    broad: level === zoom.ladder[0], // region tier: letterspaced uppercase
+  });
   labelSystem.setLevel(level);
 }
 
@@ -395,13 +438,164 @@ function onLevelChange(level) {
   currentLevel = level;
   selectedTopic = null; // topic ids are level-specific
   zoom.pinned = false;
+  hoverTopic = null;
   transitionColors();
   updateSizes();
   updateInfo(null);
   updateLevelIndicator();
   updateLegend();
   ensureLabels(level);
-  if (labelSystem) labelSystem.setHighlight(null);
+  if (labelSystem) {
+    labelSystem.setHighlight(null);
+    labelSystem.setHover(null);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Click-drill navigation: labels are the primary way to move. Clicking one
+// flies the camera to frame that cluster and descends one hierarchy tier;
+// the breadcrumb (and Esc / double-click / wheel-out) walks back up.
+
+function setTier(t) {
+  t = Math.max(0, Math.min(zoom.ladder.length - 1, t));
+  zoom.tier = t;
+  if (zoom.ladder[t] !== currentLevel) onLevelChange(zoom.ladder[t]);
+}
+
+// Bounding sphere of a topic's member points (buffer space).
+function topicFraming(topicId) {
+  const assign = topicLevels.levels[currentLevel];
+  const pos = pointsMesh.geometry.attributes.position.array;
+  let cx = 0, cy = 0, cz = 0, n = 0;
+  for (let i = 0; i < docOrder.length; i++) {
+    if (assign[docOrder[i]] !== topicId) continue;
+    cx += pos[i * 3]; cy += pos[i * 3 + 1]; cz += pos[i * 3 + 2]; n++;
+  }
+  if (!n) return null;
+  cx /= n; cy /= n; cz /= n;
+  let r2 = 0;
+  for (let i = 0; i < docOrder.length; i++) {
+    if (assign[docOrder[i]] !== topicId) continue;
+    const dx = pos[i * 3] - cx, dy = pos[i * 3 + 1] - cy, dz = pos[i * 3 + 2] - cz;
+    r2 = Math.max(r2, dx * dx + dy * dy + dz * dz);
+  }
+  const radius = Math.sqrt(r2);
+  const fovFit = radius / Math.tan(THREE.MathUtils.degToRad(camera.fov) * 0.5);
+  return {
+    center: new THREE.Vector3(cx, cy, cz),
+    dist: Math.min(26, Math.max(3.5, fovFit * 1.15)),
+  };
+}
+
+function flyTo(center, dist, pendingTier = null) {
+  stopCinematic();
+  const dir = camera.position.clone().sub(center);
+  if (dir.lengthSq() < 1e-6) dir.set(0, 0.25, 1);
+  dir.normalize();
+  fly.active = true;
+  fly.t0 = performance.now();
+  fly.dur = 1000;
+  fly.fromPos = camera.position.clone();
+  fly.toPos = center.clone().addScaledVector(dir, dist);
+  fly.fromTarget = controls.target.clone();
+  fly.toTarget = center.clone();
+  fly.pendingTier = pendingTier;
+  controls.enabled = false;
+  // Clamp free zoom around the new framing so the user can't tumble away.
+  controls.minDistance = Math.max(1.5, dist * 0.3);
+  controls.maxDistance = dist * 2.4;
+}
+
+function cancelFly() {
+  if (!fly.active) return;
+  fly.active = false;
+  // A grab mid-flight keeps the descend honest: apply the pending tier now.
+  if (fly.pendingTier !== null) { setTier(fly.pendingTier); fly.pendingTier = null; }
+  controls.enabled = true;
+  controls.target.copy(fly.toTarget);
+  controls.update();
+}
+
+function tickFly() {
+  if (!fly.active) return;
+  const t = Math.min(1, (performance.now() - fly.t0) / fly.dur);
+  const e = t * t * (3 - 2 * t);
+  camera.position.lerpVectors(fly.fromPos, fly.toPos, e);
+  controls.target.lerpVectors(fly.fromTarget, fly.toTarget, e);
+  camera.lookAt(controls.target);
+  // Descend mid-flight so the finer level fades in as the cluster fills the view.
+  if (t > 0.45 && fly.pendingTier !== null) {
+    setTier(fly.pendingTier);
+    fly.pendingTier = null;
+  }
+  if (t >= 1) {
+    fly.active = false;
+    controls.enabled = true;
+    controls.update();
+  }
+}
+
+function drillInto(topicId) {
+  const framing = topicFraming(topicId);
+  if (!framing) return;
+  const label = getLabelForTopic(topicId);
+  const nextTier = Math.min(zoom.tier + 1, zoom.ladder.length - 1);
+  crumbs.push({ topicId, label, tier: nextTier,
+    center: framing.center, dist: framing.dist });
+  hoverTopic = null;
+  labelSystem.setHover(null);
+  flyTo(framing.center, framing.dist, nextTier !== zoom.tier ? nextTier : null);
+  transitionColors(300);
+  renderBreadcrumb();
+}
+
+// index -1 = root ("All"); otherwise fly back to that crumb's framing.
+function navigateToCrumb(index) {
+  crumbs = crumbs.slice(0, index + 1);
+  if (index < 0) {
+    flyTo(new THREE.Vector3(0, 0, 0), HOME_DIST, 0);
+    controls.minDistance = 6;
+    controls.maxDistance = 60;
+  } else {
+    const c = crumbs[index];
+    flyTo(c.center, c.dist, c.tier);
+  }
+  renderBreadcrumb();
+}
+
+function upOneLevel() {
+  if (selectedTopic !== null) { clearIsolation(); return; }
+  if (crumbs.length > 0) navigateToCrumb(crumbs.length - 2);
+}
+
+function clearIsolation() {
+  selectedTopic = null;
+  zoom.pinned = false;
+  labelSystem.setHighlight(null);
+  transitionColors(300);
+  updateSizes();
+  updateLegend();
+}
+
+function onEscape() {
+  const detail = document.getElementById('detail');
+  if (detail && detail.style.display !== 'none') {
+    detail.style.display = 'none';
+    return;
+  }
+  upOneLevel();
+}
+
+function renderBreadcrumb() {
+  const el = document.getElementById('breadcrumb');
+  if (!el) return;
+  let html = `<button class="crumb${crumbs.length === 0 ? ' current' : ''}" data-i="-1">All</button>`;
+  crumbs.forEach((c, i) => {
+    const last = i === crumbs.length - 1;
+    html += `<span class="crumb-sep">&rsaquo;</span>` +
+      `<button class="crumb${last ? ' current' : ''}" data-i="${i}" title="${c.label}">${c.label}</button>`;
+  });
+  el.innerHTML = html;
 }
 
 function setColorMode(mode) {
@@ -554,16 +748,25 @@ function createUI() {
   controlBar.className = 'panel';
   controlBar.innerHTML = `
     <div id="bar-row">
+      <span id="breadcrumb" title="Click a topic label to drill in · Esc or double-click to go up"></span>
+      <span class="bar-div"></span>
       <span class="mode-group">
         <button id="mode-topic" class="mode-btn active">Topic</button><button id="mode-time" class="mode-btn">Time</button>
       </span>
-      <span id="level-indicator" title="Zoom in for finer topics, out for broader ones"></span>
+      <span id="level-indicator" title="Drill into labels for finer topics; breadcrumb climbs back out"></span>
       <button id="play-btn" class="mode-btn" title="Replay conversations in chronological order">&#9654; Replay</button>
       <button id="orbit-btn" class="mode-btn" title="Cinematic orbit (R)">&#10227; Orbit</button>
       <span id="play-date"></span>
     </div>
   `;
   document.body.appendChild(controlBar);
+
+  // Breadcrumb clicks fly back to that tier's framing.
+  document.getElementById('breadcrumb').addEventListener('click', (e) => {
+    const btn = e.target.closest('.crumb');
+    if (!btn || btn.classList.contains('current')) return;
+    navigateToCrumb(Number(btn.dataset.i));
+  });
 
   document.getElementById('mode-topic').addEventListener('click', () => setColorMode('topic'));
   document.getElementById('mode-time').addEventListener('click', () => setColorMode('time'));
@@ -741,6 +944,38 @@ function createUI() {
       color: var(--text-dim);
       font-variant-numeric: tabular-nums;
     }
+    #breadcrumb {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      max-width: 38vw;
+      overflow: hidden;
+      white-space: nowrap;
+    }
+    .crumb {
+      background: none;
+      border: none;
+      color: var(--text-dim);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 4px;
+      cursor: pointer;
+      border-radius: 5px;
+      max-width: 150px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .crumb[data-i="-1"] { max-width: none; flex-shrink: 0; }
+    .crumb:hover { color: #fff; background: rgba(255,255,255,0.08); }
+    .crumb.current { color: #fff; cursor: default; }
+    .crumb.current:hover { background: none; }
+    .crumb-sep { color: var(--text-faint); font-size: 13px; }
+    .bar-div {
+      width: 1px;
+      height: 18px;
+      background: rgba(255,255,255,0.12);
+    }
     .time-gradient {
       height: 10px;
       border-radius: 5px;
@@ -835,6 +1070,7 @@ function createUI() {
 
   updateLevelIndicator();
   updateLegend();
+  renderBreadcrumb();
 }
 
 function updateInfo(index) {
@@ -875,7 +1111,38 @@ function showDetail(index) {
   detail.style.display = 'block';
 }
 
+function setHoverTopic(topicId) {
+  if (hoverTopic === topicId) return;
+  hoverTopic = topicId;
+  labelSystem.setHover(topicId);
+  transitionColors(160);
+  if (topicId === null) updateInfo(hoveredIndex === -1 ? null : hoveredIndex);
+}
+
+// Hover slot content while the cursor is on a topic label.
+function updateTopicHover(topicId) {
+  const slot = document.getElementById('hover-slot');
+  const counts = getTopicCounts();
+  const swatch = getSpatialColors()[topicId];
+  const dot = swatch ? `<span class="legend-color" style="background:#${swatch.getHexString()}"></span>` : '';
+  slot.innerHTML = `
+    <p class="hover-title">${getLabelForTopic(topicId)}</p>
+    <p class="hover-meta">${dot}${(counts[topicId] || 0).toLocaleString()} conversations · click to zoom in</p>
+  `;
+}
+
 function onMouseMove(e) {
+  // Label rects take precedence over point hover: labels are navigation.
+  const lab = labelSystem ? labelSystem.labelAt(e.clientX, e.clientY) : null;
+  if (lab) {
+    if (hoverTopic !== lab.topicId) updateTopicHover(lab.topicId);
+    setHoverTopic(lab.topicId);
+    hoveredIndex = -1;
+    renderer.domElement.style.cursor = 'pointer';
+    return;
+  }
+  setHoverTopic(null);
+
   mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
   mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
 
@@ -902,15 +1169,33 @@ function onMouseMove(e) {
     if (hoveredIndex !== -1) {
       hoveredIndex = -1;
       updateInfo(null);
-      renderer.domElement.style.cursor = 'default';
     }
+    renderer.domElement.style.cursor = 'default';
   }
 }
 
-function onClick() {
+function wasDrag(e) {
+  return Math.hypot(e.clientX - dragOrigin.x, e.clientY - dragOrigin.y) > 5;
+}
+
+function onClick(e) {
+  if (wasDrag(e)) return;
+  const lab = labelSystem ? labelSystem.labelAt(e.clientX, e.clientY) : null;
+  if (lab) {
+    drillInto(lab.topicId);
+    return;
+  }
   if (hoveredIndex !== -1) {
     showDetail(hoveredIndex);
   }
+}
+
+// Double-click on empty space climbs one tier.
+function onDblClick(e) {
+  if (wasDrag(e)) return;
+  if (labelSystem && labelSystem.labelAt(e.clientX, e.clientY)) return;
+  if (hoveredIndex !== -1) return;
+  upOneLevel();
 }
 
 function onResize() {
@@ -958,16 +1243,49 @@ function tickCinematic() {
 
 let lastFrame = 0;
 
+// Labels must not sit under the UI: refresh panel rects a few times a second.
+let panelRects = [];
+let panelRectsAt = 0;
+function getPanelRects(now) {
+  if (now - panelRectsAt > 250) {
+    panelRectsAt = now;
+    panelRects = [];
+    for (const id of ['info', 'control-bar', 'legend', 'detail']) {
+      const el = document.getElementById(id);
+      if (!el || el.style.display === 'none') continue;
+      const r = el.getBoundingClientRect();
+      if (r.width > 0) panelRects.push({ x: r.x, y: r.y, w: r.width, h: r.height });
+    }
+  }
+  return panelRects;
+}
+
+// Camera proximity gives points presence: nearer than ~14 units they grow
+// (up to ~2.4x) and turn fully opaque, so cluster interiors aren't dust.
+function tickPointPresence() {
+  if (!pointsMesh) return;
+  const d = camera.position.distanceTo(controls.target);
+  const t = 1 - Math.min(1, Math.max(0, (d - 5) / 15)); // 1 near, 0 far
+  const e = t * t * (3 - 2 * t);
+  uPointBoost.value = 1 + 1.9 * e;
+  pointsMesh.material.opacity = 0.85 + 0.15 * e;
+}
+
 function animate() {
   const now = performance.now();
   const dt = Math.min(0.1, (now - lastFrame) / 1000) || 0.016;
   lastFrame = now;
   tickPlayback();
   tickCinematic();
-  if (!cine.active) controls.update();
+  tickFly();
+  if (!cine.active && !fly.active) controls.update();
   tickSemanticZoom();
   tickColorAnim();
-  if (labelSystem) labelSystem.update(camera, renderer.domElement.clientHeight, dt);
+  tickPointPresence();
+  if (labelSystem) {
+    labelSystem.update(camera,
+      { w: window.innerWidth, h: window.innerHeight }, dt, getPanelRects(now));
+  }
   renderer.render(scene, camera);
 }
 
@@ -987,6 +1305,11 @@ async function main() {
     get level() { return currentLevel; },
     get zoom() { return zoom; },
     get labels() { return labelSystem; },
+    get crumbs() { return crumbs; },
+    get fly() { return fly; },
+    get hoverTopic() { return hoverTopic; },
+    drill(topicId) { drillInto(topicId); },
+    up() { upOneLevel(); },
     setDist(d) { camera.position.setLength(d); controls.update(); },
   };
 }
