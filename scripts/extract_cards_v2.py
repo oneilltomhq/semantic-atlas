@@ -394,6 +394,10 @@ def load_store(cards_path: Path) -> dict:
                 line = line.strip()
                 if line:
                     card = json.loads(line)
+                    # Old store versions wrote null timestamps; normalize so
+                    # merge comparisons never see None.
+                    if card.get("updated_at") is None:
+                        card["updated_at"] = 0.0
                     store[card["id"]] = card
     return store
 
@@ -409,7 +413,7 @@ def merge_cards(store: dict, new_cards: list) -> tuple[int, int]:
         if old is None:
             store[card["id"]] = card
             added += 1
-        elif card.get("updated_at", 0) >= old.get("updated_at", 0):
+        elif (card.get("updated_at") or 0) >= (old.get("updated_at") or 0):
             if card.get("content_hash") != old.get("content_hash"):
                 updated += 1
             store[card["id"]] = card

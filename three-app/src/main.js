@@ -219,7 +219,9 @@ function updateColors(colorArray) {
   for (let i = 0; i < count; i++) {
     const docIdx = docOrder[i];
     if (colorMode === 'time') {
-      getColorForTime(docTimes[docIdx], color);
+      // Undated docs render grey rather than masquerading as the oldest.
+      if (docTimes[docIdx] > 0) getColorForTime(docTimes[docIdx], color);
+      else color.set(NOISE_COLOR);
     } else {
       color.set(getColorForTopic(getTopicForDoc(docIdx)));
     }
@@ -294,10 +296,12 @@ function updateLegend() {
 
   if (colorMode === 'time') {
     const stops = TIME_STOPS.map(c => '#' + c.getHexString()).join(', ');
+    const undated = docTimes.filter(t => !(t > 0)).length;
     legend.innerHTML = `
       <div class="legend-title">Recency</div>
       <div class="time-gradient" style="background:linear-gradient(to right, ${stops})"></div>
       <div class="time-range"><span>${fmtDate(timeMin)}</span><span>${fmtDate(timeMax)}</span></div>
+      ${undated ? `<div class="time-range" style="margin-top:6px"><span style="color:#888">■ undated</span><span>${undated.toLocaleString()}</span></div>` : ''}
     `;
     return;
   }
