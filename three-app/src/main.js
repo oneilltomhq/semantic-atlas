@@ -13,7 +13,7 @@ let cards = {};          // id -> {title, card_text, source}
 let topicLevels = null;  // {ids, levels, level_order}
 let topicLabels = null;  // {level: {topicId: label}}
 let currentLevel = 'leaf';
-let colorMode = 'topic'; // 'topic' | 'space' | 'time'
+let colorMode = 'space'; // 'topic' | 'space' | 'time'
 let selectedTopic = null; // topic id isolated via legend click, or null
 let spatialColorCache = {}; // level -> {topicId: THREE.Color}, gamut-style hues
 let docOrder = [];       // buffer index -> doc index, sorted by updated_at
@@ -425,7 +425,7 @@ function createUI() {
     </div>
     <div id="mode-row">
       <span class="mode-group">
-        <button id="mode-topic" class="mode-btn active">Topic</button><button id="mode-space" class="mode-btn">Space</button><button id="mode-time" class="mode-btn">Time</button>
+        <button id="mode-topic" class="mode-btn">Topic</button><button id="mode-space" class="mode-btn active">Space</button><button id="mode-time" class="mode-btn">Time</button>
       </span>
       <button id="play-btn" class="mode-btn">&#9654; Replay history</button>
       <span id="play-date"></span>
