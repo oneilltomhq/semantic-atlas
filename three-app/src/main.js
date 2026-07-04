@@ -1,6 +1,6 @@
 import * as THREE from 'three/webgpu';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { attribute, uniform } from 'three/tsl';
+import { instancedBufferAttribute, uniform, uv, vec4, smoothstep, float, positionView, clamp } from 'three/tsl';
 import { createLabelSystem } from './labels.js';
 
 const BASE_SIZE = 0.15;      // world size of a point at rest
@@ -8,10 +8,10 @@ const SELECTED_SIZE = 0.26;  // isolated-topic points swell for easier clicking
 const HOME_DIST = 30;        // root framing distance
 
 let scene, camera, renderer, controls;
-let pointsMesh = null;
+let pointsMesh = null;   // THREE.Sprite rendering all docs as instanced quads
+let posAttr, colAttr, sizAttr; // instanced attributes (buffer order = docOrder)
+let uPointOpacity, uPxScale;
 let labelSystem = null;
-let raycaster = new THREE.Raycaster();
-let mouse = new THREE.Vector2();
 let hoveredIndex = -1;
 
 // Data
@@ -194,25 +194,23 @@ async function init() {
     cancelFly();
     dragOrigin.x = e.clientX; dragOrigin.y = e.clientY;
   });
-
-  // Adjust raycaster for points
-  raycaster.params.Points.threshold = 0.3;
 }
 
+// Docs render as instanced sprite quads (PointsNodeMaterial). THREE.Points is
+// a dead end here: WebGPU rasterizes point primitives at a fixed 1px, so
+// size/sizeNode are silently ignored — the "clusters feel like dust" bug.
 function createPoints() {
   // Clear existing
   if (pointsMesh) {
     scene.remove(pointsMesh);
-    pointsMesh.geometry.dispose();
     pointsMesh.material.dispose();
   }
 
   const count = positions.length;
-  const geometry = new THREE.BufferGeometry();
 
   // Positions
   const posArray = new Float32Array(count * 3);
-  
+
   // Find bounds to center the visualization
   let minX = Infinity, maxX = -Infinity;
   let minY = Infinity, maxY = -Infinity;
@@ -238,31 +236,43 @@ function createPoints() {
     posArray[i * 3 + 2] = (p.z - centerZ) * scale;
   });
 
-  geometry.setAttribute('position', new THREE.BufferAttribute(posArray, 3));
+  posAttr = new THREE.InstancedBufferAttribute(posArray, 3);
 
   // Colors
   const colorArray = new Float32Array(count * 3);
   updateColors(colorArray);
-  geometry.setAttribute('color', new THREE.BufferAttribute(colorArray, 3));
+  colAttr = new THREE.InstancedBufferAttribute(colorArray, 3);
+  colAttr.setUsage(THREE.DynamicDrawUsage);
 
   // Per-point size, so an isolated topic can swell above the rest.
   const sizeArray = new Float32Array(count);
-  geometry.setAttribute('size', new THREE.BufferAttribute(sizeArray, 1));
+  sizAttr = new THREE.InstancedBufferAttribute(sizeArray, 1);
   updateSizes(sizeArray);
 
-  const material = new THREE.PointsMaterial({
-    size: BASE_SIZE,
-    vertexColors: true,
-    sizeAttenuation: true,
-    transparent: true,
-    opacity: 0.85,
-  });
-  // Per-point size, times a camera-proximity boost so cluster interiors
-  // don't feel like dust when you fly inside.
+  const material = new THREE.PointsNodeMaterial();
+  material.transparent = true;
+  material.depthWrite = false;
+  material.positionNode = instancedBufferAttribute(posAttr);
+  // Manual, px-clamped size attenuation: world size projected to CSS px via
+  // uPxScale (= viewportH / 2tan(fov/2)), then clamped so points read as
+  // fine grain far away but never balloon into blobs up close. The proximity
+  // boost gives interiors presence in the mid range.
   uPointBoost = uniform(1);
-  material.sizeNode = attribute('size').mul(uPointBoost);
+  uPointOpacity = uniform(0.85);
+  uPxScale = uniform(1);
+  material.sizeAttenuation = false; // sizeNode is CSS px
+  material.sizeNode = clamp(
+    instancedBufferAttribute(sizAttr).mul(uPointBoost).mul(uPxScale)
+      .div(positionView.z.negate()),
+    1.3, 7.5);
+  // Round dot with a soft rim instead of a hard square quad.
+  const d = uv().distance(0.5);
+  const disc = float(1).sub(smoothstep(0.36, 0.5, d));
+  material.colorNode = vec4(instancedBufferAttribute(colAttr), disc.mul(uPointOpacity));
 
-  pointsMesh = new THREE.Points(geometry, material);
+  pointsMesh = new THREE.Sprite(material);
+  pointsMesh.count = count;
+  pointsMesh.frustumCulled = false;
   scene.add(pointsMesh);
 }
 
@@ -270,7 +280,7 @@ function createPoints() {
 let colorAnim = { active: false, start: 0, duration: 450, from: null, to: null };
 
 function transitionColors(duration = 450) {
-  const attr = pointsMesh.geometry.attributes.color;
+  const attr = colAttr;
   if (!colorAnim.from) {
     colorAnim.from = new Float32Array(attr.array.length);
     colorAnim.to = new Float32Array(attr.array.length);
@@ -286,10 +296,10 @@ function tickColorAnim() {
   if (!colorAnim.active) return;
   const t = Math.min(1, (performance.now() - colorAnim.start) / colorAnim.duration);
   const e = t * t * (3 - 2 * t); // smoothstep
-  const arr = pointsMesh.geometry.attributes.color.array;
+  const arr = colAttr.array;
   const { from, to } = colorAnim;
   for (let i = 0; i < arr.length; i++) arr[i] = from[i] + (to[i] - from[i]) * e;
-  pointsMesh.geometry.attributes.color.needsUpdate = true;
+  colAttr.needsUpdate = true;
   if (t >= 1) colorAnim.active = false;
 }
 
@@ -329,14 +339,14 @@ function updateColors(colorArray) {
     return;
   }
   colorAnim.active = false;
-  computeColors(pointsMesh.geometry.attributes.color.array);
-  pointsMesh.geometry.attributes.color.needsUpdate = true;
+  computeColors(colAttr.array);
+  colAttr.needsUpdate = true;
 }
 
 function updateSizes(sizeArray) {
   if (!sizeArray) {
     if (!pointsMesh) return;
-    sizeArray = pointsMesh.geometry.attributes.size.array;
+    sizeArray = sizAttr.array;
   }
   const count = positions.length;
   for (let i = 0; i < count; i++) {
@@ -345,7 +355,7 @@ function updateSizes(sizeArray) {
       selectedTopic !== null && getTopicForDoc(docIdx) === selectedTopic;
     sizeArray[i] = isSelected ? SELECTED_SIZE : BASE_SIZE;
   }
-  if (pointsMesh) pointsMesh.geometry.attributes.size.needsUpdate = true;
+  if (sizAttr) sizAttr.needsUpdate = true;
 }
 
 // Label anchor per topic: centroid of member points, snapped to the member
@@ -353,7 +363,7 @@ function updateSizes(sizeArray) {
 // between lobes of a non-convex cluster.
 function computeLabelAnchors(level) {
   const assign = topicLevels.levels[level];
-  const pos = pointsMesh.geometry.attributes.position.array;
+  const pos = posAttr.array;
   const acc = {}; // topicId -> [sumX, sumY, sumZ, n]
   for (let i = 0; i < docOrder.length; i++) {
     const t = assign[docOrder[i]];
@@ -465,7 +475,7 @@ function setTier(t) {
 // Bounding sphere of a topic's member points (buffer space).
 function topicFraming(topicId) {
   const assign = topicLevels.levels[currentLevel];
-  const pos = pointsMesh.geometry.attributes.position.array;
+  const pos = posAttr.array;
   let cx = 0, cy = 0, cz = 0, n = 0;
   for (let i = 0; i < docOrder.length; i++) {
     if (assign[docOrder[i]] !== topicId) continue;
@@ -610,7 +620,7 @@ function setColorMode(mode) {
 function startPlayback() {
   playback.active = true;
   playback.start = performance.now();
-  pointsMesh.geometry.setDrawRange(0, 0);
+  pointsMesh.count = 0;
 }
 
 function tickPlayback() {
@@ -618,12 +628,12 @@ function tickPlayback() {
   const t = Math.min(1, (performance.now() - playback.start) / playback.durationMs);
   const eased = t * t * (3 - 2 * t); // smoothstep
   const count = Math.max(1, Math.round(eased * positions.length));
-  pointsMesh.geometry.setDrawRange(0, count);
+  pointsMesh.count = count;
   const dateEl = document.getElementById('play-date');
   dateEl.textContent = fmtDate(docTimes[docOrder[count - 1]]);
   if (t >= 1) {
     playback.active = false;
-    pointsMesh.geometry.setDrawRange(0, Infinity);
+    pointsMesh.count = positions.length;
     dateEl.textContent = '';
   }
 }
@@ -1131,6 +1141,34 @@ function updateTopicHover(topicId) {
   `;
 }
 
+// Screen-space point picking: instanced sprites can't use Raycaster's Points
+// path, and 5.3k projections per mousemove is cheap. Returns the buffer index
+// of the nearest drawn point within a small px radius, or -1.
+const _pickMat = new THREE.Matrix4();
+function pickPoint(px, py) {
+  if (!pointsMesh) return -1;
+  _pickMat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+  const me = _pickMat.elements;
+  const pos = posAttr.array;
+  const w = window.innerWidth, h = window.innerHeight;
+  const n = Math.min(pointsMesh.count, positions.length);
+  let best = -1, bestD2 = 9 * 9; // 9px grab radius
+  for (let i = 0; i < n; i++) {
+    // Dimmed points aren't hoverable while a topic is isolated.
+    if (selectedTopic !== null &&
+        getTopicForDoc(docOrder[i]) !== selectedTopic) continue;
+    const x = pos[i * 3], y = pos[i * 3 + 1], z = pos[i * 3 + 2];
+    const cw = me[3] * x + me[7] * y + me[11] * z + me[15];
+    if (cw <= 0) continue; // behind the camera
+    const sx = ((me[0] * x + me[4] * y + me[8] * z + me[12]) / cw * 0.5 + 0.5) * w;
+    const sy = (-(me[1] * x + me[5] * y + me[9] * z + me[13]) / cw * 0.5 + 0.5) * h;
+    const dx = sx - px, dy = sy - py;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < bestD2) { bestD2 = d2; best = i; }
+  }
+  return best;
+}
+
 function onMouseMove(e) {
   // Label rects take precedence over point hover: labels are navigation.
   const lab = labelSystem ? labelSystem.labelAt(e.clientX, e.clientY) : null;
@@ -1143,23 +1181,10 @@ function onMouseMove(e) {
   }
   setHoverTopic(null);
 
-  mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
-  mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+  const hit = pickPoint(e.clientX, e.clientY);
 
-  raycaster.setFromCamera(mouse, camera);
-  const intersects = raycaster.intersectObject(pointsMesh);
-
-  // When a topic is isolated, dimmed points aren't clickable — skip past them
-  // to the nearest hit that belongs to the selected topic.
-  let hit = intersects[0];
-  if (selectedTopic !== null) {
-    hit = intersects.find(
-      (it) => getTopicForDoc(docOrder[it.index]) === selectedTopic
-    );
-  }
-
-  if (hit) {
-    const index = docOrder[hit.index]; // buffer idx -> doc idx
+  if (hit !== -1) {
+    const index = docOrder[hit]; // buffer idx -> doc idx
     if (hoveredIndex !== index) {
       hoveredIndex = index;
       updateInfo(index);
@@ -1264,11 +1289,13 @@ function getPanelRects(now) {
 // (up to ~2.4x) and turn fully opaque, so cluster interiors aren't dust.
 function tickPointPresence() {
   if (!pointsMesh) return;
+  uPxScale.value = window.innerHeight /
+    (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) * 0.5));
   const d = camera.position.distanceTo(controls.target);
   const t = 1 - Math.min(1, Math.max(0, (d - 5) / 15)); // 1 near, 0 far
   const e = t * t * (3 - 2 * t);
   uPointBoost.value = 1 + 1.9 * e;
-  pointsMesh.material.opacity = 0.85 + 0.15 * e;
+  uPointOpacity.value = 0.85 + 0.15 * e;
 }
 
 function animate() {
