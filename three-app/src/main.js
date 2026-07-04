@@ -13,8 +13,9 @@ let cards = {};          // id -> {title, card_text, source}
 let topicLevels = null;  // {ids, levels, level_order}
 let topicLabels = null;  // {level: {topicId: label}}
 let currentLevel = 'leaf';
-let colorMode = 'topic'; // 'topic' | 'time'
+let colorMode = 'topic'; // 'topic' | 'space' | 'time'
 let selectedTopic = null; // topic id isolated via legend click, or null
+let spatialColorCache = {}; // level -> {topicId: THREE.Color}, gamut-style hues
 let docOrder = [];       // buffer index -> doc index, sorted by updated_at
 let docTimes = [];       // doc index -> epoch seconds (0 if unknown)
 let timeMin = 0, timeMax = 1;
@@ -94,6 +95,38 @@ function getTopicForDoc(docIndex) {
 function getColorForTopic(topicId) {
   if (topicId === -1) return NOISE_COLOR;
   return COLORS[topicId % COLORS.length];
+}
+
+// Gamut-style spatial colors: hue = azimuth of the topic centroid around the
+// cloud center, lightness = centroid height. Semantically-near topics land on
+// near hues, so color flows coherently across the space.
+function getSpatialColors() {
+  if (spatialColorCache[currentLevel]) return spatialColorCache[currentLevel];
+
+  const assignments = topicLevels.levels[currentLevel];
+  const sums = {};
+  let cx = 0, cy = 0, cz = 0;
+  positions.forEach((p, i) => {
+    cx += p.x; cy += p.y; cz += p.z;
+    const t = assignments[i];
+    if (t === -1) return;
+    const s = sums[t] || (sums[t] = [0, 0, 0, 0]);
+    s[0] += p.x; s[1] += p.y; s[2] += p.z; s[3]++;
+  });
+  cx /= positions.length; cy /= positions.length; cz /= positions.length;
+
+  const centroids = Object.entries(sums).map(([t, s]) =>
+    [t, s[0] / s[3] - cx, s[1] / s[3] - cy, s[2] / s[3] - cz]);
+  const maxY = Math.max(...centroids.map(c => Math.abs(c[2])), 1e-6);
+
+  const colors = {};
+  centroids.forEach(([t, x, y, z]) => {
+    const hue = (Math.atan2(z, x) / (2 * Math.PI) + 1) % 1;
+    const light = 0.5 + 0.2 * (y / maxY);
+    colors[t] = new THREE.Color().setHSL(hue, 0.72, light);
+  });
+  spatialColorCache[currentLevel] = colors;
+  return colors;
 }
 
 // Cool deep blue (oldest) -> cyan -> warm yellow (newest); reads well on the dark bg.
@@ -223,6 +256,10 @@ function updateColors(colorArray) {
       // Undated docs render grey rather than masquerading as the oldest.
       if (docTimes[docIdx] > 0) getColorForTime(docTimes[docIdx], color);
       else color.set(NOISE_COLOR);
+    } else if (colorMode === 'space') {
+      const spatial = getSpatialColors()[getTopicForDoc(docIdx)];
+      if (spatial) color.copy(spatial);
+      else color.set(NOISE_COLOR);
     } else {
       color.set(getColorForTopic(getTopicForDoc(docIdx)));
     }
@@ -251,8 +288,9 @@ function onLevelChange(level) {
 
 function setColorMode(mode) {
   colorMode = mode;
-  document.getElementById('mode-topic').classList.toggle('active', mode === 'topic');
-  document.getElementById('mode-time').classList.toggle('active', mode === 'time');
+  for (const m of ['topic', 'space', 'time']) {
+    document.getElementById(`mode-${m}`).classList.toggle('active', mode === m);
+  }
   updateColors();
   updateLegend();
 }
@@ -314,18 +352,20 @@ function updateLegend() {
 
   const counts = getTopicCounts();
   const labels = topicLabels[currentLevel] || {};
-  
+  const spatial = colorMode === 'space' ? getSpatialColors() : null;
+
   // Sort topics by count (descending), noise last
   const topics = Object.keys(counts)
     .map(Number)
     .filter(t => t !== -1)
     .sort((a, b) => counts[b] - counts[a]);
-  
+
   let html = '<div class="legend-title">Topics</div>';
-  
+
   topics.forEach(topicId => {
-    const color = getColorForTopic(topicId);
-    const colorHex = '#' + color.toString(16).padStart(6, '0');
+    const colorHex = spatial
+      ? '#' + (spatial[topicId]?.getHexString() ?? '333333')
+      : '#' + getColorForTopic(topicId).toString(16).padStart(6, '0');
     const label = labels[topicId] || `Topic ${topicId}`;
     const count = counts[topicId];
     
@@ -361,7 +401,7 @@ function createUI() {
   // Click a legend row to isolate that topic (click again to clear).
   legend.addEventListener('click', (e) => {
     const row = e.target.closest('.legend-item');
-    if (!row || colorMode !== 'topic') return;
+    if (!row || colorMode === 'time') return;
     const topicId = Number(row.dataset.topic);
     selectedTopic = selectedTopic === topicId ? null : topicId;
     updateColors();
@@ -385,7 +425,7 @@ function createUI() {
     </div>
     <div id="mode-row">
       <span class="mode-group">
-        <button id="mode-topic" class="mode-btn active">Topic</button><button id="mode-time" class="mode-btn">Time</button>
+        <button id="mode-topic" class="mode-btn active">Topic</button><button id="mode-space" class="mode-btn">Space</button><button id="mode-time" class="mode-btn">Time</button>
       </span>
       <button id="play-btn" class="mode-btn">&#9654; Replay history</button>
       <span id="play-date"></span>
@@ -394,6 +434,7 @@ function createUI() {
   document.body.appendChild(sliderContainer);
 
   document.getElementById('mode-topic').addEventListener('click', () => setColorMode('topic'));
+  document.getElementById('mode-space').addEventListener('click', () => setColorMode('space'));
   document.getElementById('mode-time').addEventListener('click', () => setColorMode('time'));
   document.getElementById('play-btn').addEventListener('click', startPlayback);
 
