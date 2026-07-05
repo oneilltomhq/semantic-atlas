@@ -327,14 +327,20 @@ def detect_provider(convos) -> str | None:
     return None
 
 
-def find_conversations_entry(zf: zipfile.ZipFile) -> str | None:
-    """Locate conversations.json anywhere in the archive (shallowest wins, ignore mac cruft)."""
+CONVERSATIONS_FILE_RE = re.compile(r"^conversations(-\d+)?\.json$")
+
+
+def find_conversations_entries(zf: zipfile.ZipFile) -> list[str]:
+    """Locate conversations.json — or sharded conversations-000.json etc. — anywhere
+    in the archive (shallowest level wins, ignore mac cruft and shared_conversations)."""
     cands = [
         n for n in zf.namelist()
-        if n.rsplit("/", 1)[-1] == "conversations.json" and not n.startswith("__MACOSX")
+        if CONVERSATIONS_FILE_RE.match(n.rsplit("/", 1)[-1]) and not n.startswith("__MACOSX")
     ]
-    cands.sort(key=lambda n: n.count("/"))
-    return cands[0] if cands else None
+    if not cands:
+        return []
+    depth = min(n.count("/") for n in cands)
+    return sorted(n for n in cands if n.count("/") == depth)
 
 
 def iter_sources(imports_dir: Path):
@@ -355,12 +361,18 @@ def iter_sources(imports_dir: Path):
         if path.suffix.lower() == ".zip":
             try:
                 with zipfile.ZipFile(path) as zf:
-                    entry = find_conversations_entry(zf)
-                    if not entry:
-                        warn(f"no conversations.json inside {path.name} — skipping")
+                    entries = find_conversations_entries(zf)
+                    if not entries:
+                        warn(f"no conversations*.json inside {path.name} — skipping")
                         continue
-                    with zf.open(entry) as f:
-                        convos = json.load(f)
+                    convos = []
+                    for entry in entries:
+                        with zf.open(entry) as f:
+                            shard = json.load(f)
+                        if isinstance(shard, list):
+                            convos.extend(shard)
+                        else:
+                            warn(f"{path.name}:{entry} is not a list — skipping shard")
             except zipfile.BadZipFile:
                 warn(f"{path.name} is not a valid zip (corrupt/partial download?) — skipping")
                 continue
@@ -394,6 +406,10 @@ def load_store(cards_path: Path) -> dict:
                 line = line.strip()
                 if line:
                     card = json.loads(line)
+                    # Old store versions wrote null timestamps; normalize so
+                    # merge comparisons never see None.
+                    if card.get("updated_at") is None:
+                        card["updated_at"] = 0.0
                     store[card["id"]] = card
     return store
 
@@ -409,7 +425,7 @@ def merge_cards(store: dict, new_cards: list) -> tuple[int, int]:
         if old is None:
             store[card["id"]] = card
             added += 1
-        elif card.get("updated_at", 0) >= old.get("updated_at", 0):
+        elif (card.get("updated_at") or 0) >= (old.get("updated_at") or 0):
             if card.get("content_hash") != old.get("content_hash"):
                 updated += 1
             store[card["id"]] = card

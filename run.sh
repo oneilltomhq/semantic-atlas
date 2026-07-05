@@ -20,6 +20,13 @@ echo "==> [1/4] Extracting cards from imports/"
 uv run python scripts/extract_cards_v2.py
 
 echo "==> [2/4] Embedding + clustering"
+# Embedding is the one heavy step (hours on CPU for a big corpus). If Modal is
+# configured, GPU-embed into the shared cache first; the local step then finds
+# everything cached. Opt out with SEMANTIC_ATLAS_NO_MODAL=1.
+if [ -z "${SEMANTIC_ATLAS_NO_MODAL:-}" ] && [ -f "$HOME/.modal.toml" ]; then
+  echo "    Modal detected — GPU-embedding via scripts/embed_modal.py"
+  uv run --with modal python scripts/embed_modal.py
+fi
 uv run python scripts/embed_and_cluster_v2.py
 
 echo "==> [3/4] BERTopic hierarchy + 3D coordinates"
