@@ -33,8 +33,10 @@ let cine = { active: false, theta: 0, a: 30, b: 22, y0: 0, bob: 4, speed: 0.12, 
 // fine up close), with hysteresis so the level doesn't flap at boundaries.
 // Isolating a topic pins the level until the selection is cleared.
 let zoom = { ladder: [], thresholds: [24, 14, 8], tier: 0, hysteresis: 0.1, pinned: false };
-// Click-drill navigation: each crumb is a topic the user drilled into,
-// with the camera framing that showed it. Empty = root ("All").
+// Click-drill navigation: drilling ENTERS a region. Each crumb is a full
+// scope: the region's member docs, the finer level where it genuinely forks
+// (tier-skipping past non-forks), the child topics allowed to label
+// themselves, and the camera framing. Empty = root ("All", global behavior).
 let crumbs = [];
 let hoverTopic = null;   // topic under the cursor via its label rect
 // Eased, interruption-safe camera fly (label click / breadcrumb).
@@ -148,6 +150,8 @@ function getLabelForTopic(topicId) {
 }
 
 function getTopicCount() {
+  const scope = currentScope();
+  if (scope && scope.childLevel === currentLevel) return scope.childTopics.size;
   const topics = new Set(topicLevels.levels[currentLevel]);
   topics.delete(-1);
   return topics.size;
@@ -305,6 +309,7 @@ function tickColorAnim() {
 
 function computeColors(colorArray) {
   const count = positions.length;
+  const scope = currentScope();
 
   const color = new THREE.Color();
   for (let i = 0; i < count; i++) {
@@ -318,14 +323,20 @@ function computeColors(colorArray) {
       if (spatial) color.copy(spatial);
       else color.set(NOISE_COLOR);
     }
-    // Legend selection dims everything outside the chosen topic.
-    if (selectedTopic !== null && getTopicForDoc(docIdx) !== selectedTopic) {
-      color.multiplyScalar(0.12);
-    }
-    // Label hover: members glow toward white, the rest recede.
-    if (hoverTopic !== null) {
-      if (getTopicForDoc(docIdx) === hoverTopic) color.lerp(WHITE, 0.35);
-      else color.multiplyScalar(0.45);
+    // Drilled scope: everything outside the entered region recedes hard.
+    // Selection/hover effects only apply within the scope.
+    if (scope && !scope.docSet.has(docIdx)) {
+      color.multiplyScalar(0.07);
+    } else {
+      // Legend selection dims everything outside the chosen topic.
+      if (selectedTopic !== null && getTopicForDoc(docIdx) !== selectedTopic) {
+        color.multiplyScalar(0.12);
+      }
+      // Label hover: members glow toward white, the rest recede.
+      if (hoverTopic !== null) {
+        if (getTopicForDoc(docIdx) === hoverTopic) color.lerp(WHITE, 0.35);
+        else color.multiplyScalar(0.45);
+      }
     }
     colorArray[i * 3] = color.r;
     colorArray[i * 3 + 1] = color.g;
@@ -349,8 +360,15 @@ function updateSizes(sizeArray) {
     sizeArray = sizAttr.array;
   }
   const count = positions.length;
+  const scope = currentScope();
   for (let i = 0; i < count; i++) {
     const docIdx = docOrder[i];
+    // Outside the drilled region points also shrink: dense sprite overlap
+    // accumulates alpha, so color dimming alone reads too bright.
+    if (scope && !scope.docSet.has(docIdx)) {
+      sizeArray[i] = BASE_SIZE * 0.5;
+      continue;
+    }
     const isSelected =
       selectedTopic !== null && getTopicForDoc(docIdx) === selectedTopic;
     sizeArray[i] = isSelected ? SELECTED_SIZE : BASE_SIZE;
@@ -413,15 +431,11 @@ function setupSemanticZoom() {
 
 function tickSemanticZoom() {
   if (zoom.pinned || fly.active || zoom.ladder.length === 0) return;
+  // While drilled, the drill path owns the level: distance-based switching is
+  // disabled entirely (wheel/drag stay free within the framing clamps) and
+  // re-arms only back at root.
+  if (crumbs.length > 0) return;
   const d = camera.position.distanceTo(controls.target);
-
-  // While drilled, distance zoom is only a fallback: wheeling well past the
-  // drilled framing pops one breadcrumb (the drill path drives the level).
-  if (crumbs.length > 0) {
-    const top = crumbs[crumbs.length - 1];
-    if (d > top.dist * 1.9) navigateToCrumb(crumbs.length - 2);
-    return;
-  }
 
   const h = zoom.hysteresis;
   let t = zoom.tier;
@@ -444,27 +458,42 @@ function ensureLabels(level) {
   labelSystem.setLevel(level);
 }
 
+// Re-sync every scope-dependent visual (point dim, label set, legend, level
+// indicator) with the current drill path + level. Safe to call any time.
+function applyScope() {
+  const scope = currentScope();
+  transitionColors(300);
+  updateSizes();
+  updateLevelIndicator();
+  updateLegend();
+  ensureLabels(currentLevel);
+  if (labelSystem) {
+    labelSystem.setScope(currentLevel,
+      scope && scope.childLevel === currentLevel ? scope.childTopics : null);
+    labelSystem.setHighlight(selectedTopic);
+  }
+}
+
 function onLevelChange(level) {
   currentLevel = level;
   selectedTopic = null; // topic ids are level-specific
   zoom.pinned = false;
   hoverTopic = null;
-  transitionColors();
-  updateSizes();
   updateInfo(null);
-  updateLevelIndicator();
-  updateLegend();
-  ensureLabels(level);
-  if (labelSystem) {
-    labelSystem.setHighlight(null);
-    labelSystem.setHover(null);
-  }
+  if (labelSystem) labelSystem.setHover(null);
+  applyScope();
 }
 
 // ---------------------------------------------------------------------------
 // Click-drill navigation: labels are the primary way to move. Clicking one
-// flies the camera to frame that cluster and descends one hierarchy tier;
-// the breadcrumb (and Esc / double-click / wheel-out) walks back up.
+// ENTERS that region: the camera frames its bounding sphere, everything
+// outside dims hard, and only the region's genuine children (at the first
+// finer level where it actually forks) get labels. The breadcrumb (and
+// Esc / double-click) walks scope levels back out; root is global behavior.
+
+function currentScope() {
+  return crumbs.length ? crumbs[crumbs.length - 1] : null;
+}
 
 function setTier(t) {
   t = Math.max(0, Math.min(zoom.ladder.length - 1, t));
@@ -472,36 +501,128 @@ function setTier(t) {
   if (zoom.ladder[t] !== currentLevel) onLevelChange(zoom.ladder[t]);
 }
 
-// Bounding sphere of a topic's member points (buffer space).
-function topicFraming(topicId) {
-  const assign = topicLevels.levels[currentLevel];
+// Camera framing (bounding sphere, fit with margin) of a doc set.
+function scopeFraming(docSet) {
   const pos = posAttr.array;
   let cx = 0, cy = 0, cz = 0, n = 0;
   for (let i = 0; i < docOrder.length; i++) {
-    if (assign[docOrder[i]] !== topicId) continue;
+    if (!docSet.has(docOrder[i])) continue;
     cx += pos[i * 3]; cy += pos[i * 3 + 1]; cz += pos[i * 3 + 2]; n++;
   }
   if (!n) return null;
   cx /= n; cy /= n; cz /= n;
-  let r2 = 0;
+  // Robust radius: a straggler doc shouldn't zoom the whole region out, so
+  // fit the 92nd-percentile distance (with extra margin) instead of the max.
+  const d2s = [];
   for (let i = 0; i < docOrder.length; i++) {
-    if (assign[docOrder[i]] !== topicId) continue;
+    if (!docSet.has(docOrder[i])) continue;
     const dx = pos[i * 3] - cx, dy = pos[i * 3 + 1] - cy, dz = pos[i * 3 + 2] - cz;
-    r2 = Math.max(r2, dx * dx + dy * dy + dz * dz);
+    d2s.push(dx * dx + dy * dy + dz * dz);
   }
-  const radius = Math.sqrt(r2);
+  d2s.sort((a, b) => a - b);
+  const radius = Math.sqrt(d2s[Math.min(d2s.length - 1, Math.floor(d2s.length * 0.92))]);
   const fovFit = radius / Math.tan(THREE.MathUtils.degToRad(camera.fov) * 0.5);
   return {
     center: new THREE.Vector3(cx, cy, cz),
-    dist: Math.min(26, Math.max(3.5, fovFit * 1.15)),
+    dist: Math.min(26, Math.max(3.5, fovFit * 1.3)),
   };
 }
 
-function flyTo(center, dist, pendingTier = null) {
+// Build the scope for entering (level, topicId): member docs, plus the first
+// finer level where the region genuinely forks into >=2 meaningful children
+// (>= 5 docs or >= 5% of the region, and mostly inside it). Non-forking
+// levels are skipped outright — that's what kills the X > X > X breadcrumb.
+// If it never forks before/at leaf, the scope bottoms out: childLevel stays
+// this level and the region's own label is the only one left.
+function buildScope(level, topicId) {
+  const assign = topicLevels.levels[level];
+  const docSet = new Set();
+  for (let i = 0; i < assign.length; i++) {
+    if (assign[i] === topicId) docSet.add(i);
+  }
+  if (!docSet.size) return null;
+
+  let childLevel = level;
+  let childTopics = new Set([topicId]);
+  const minDocs = Math.max(5, Math.ceil(docSet.size * 0.05));
+  for (let j = zoom.ladder.indexOf(level) + 1; j < zoom.ladder.length; j++) {
+    const lv = zoom.ladder[j];
+    const a = topicLevels.levels[lv];
+    const inside = {}, total = {};
+    for (let i = 0; i < a.length; i++) {
+      const t = a[i];
+      if (t === -1) continue;
+      total[t] = (total[t] || 0) + 1;
+      if (docSet.has(i)) inside[t] = (inside[t] || 0) + 1;
+    }
+    const kids = Object.keys(inside).map(Number).filter(t =>
+      inside[t] >= minDocs && inside[t] / total[t] >= 0.5);
+    if (kids.length >= 2) {
+      childLevel = lv;
+      childTopics = new Set(kids);
+      break;
+    }
+  }
+
+  const framing = scopeFraming(docSet);
+  if (!framing) return null;
+
+  // Separation axis of the two biggest children (buffer space): the camera
+  // approaches side-on to it, so the fork actually reads as two labels
+  // instead of one child hiding behind the other.
+  let sepAxis = null;
+  if (childLevel !== level) {
+    const a = topicLevels.levels[childLevel];
+    const inScope = {};
+    docSet.forEach(i => { inScope[a[i]] = (inScope[a[i]] || 0) + 1; });
+    const top2 = [...childTopics]
+      .sort((x, y) => (inScope[y] || 0) - (inScope[x] || 0)).slice(0, 2);
+    const pos = posAttr.array;
+    const acc = new Map(top2.map(t => [t, [0, 0, 0, 0]]));
+    for (let i = 0; i < docOrder.length; i++) {
+      const d = docOrder[i];
+      if (!docSet.has(d) || !acc.has(a[d])) continue;
+      const s = acc.get(a[d]);
+      s[0] += pos[i * 3]; s[1] += pos[i * 3 + 1]; s[2] += pos[i * 3 + 2]; s[3]++;
+    }
+    const [s1, s2] = top2.map(t => acc.get(t));
+    if (s1[3] && s2[3]) {
+      sepAxis = new THREE.Vector3(
+        s1[0] / s1[3] - s2[0] / s2[3],
+        s1[1] / s1[3] - s2[1] / s2[3],
+        s1[2] / s1[3] - s2[2] / s2[3]);
+      sepAxis = sepAxis.lengthSq() > 1e-6 ? sepAxis.normalize() : null;
+    }
+  }
+
+  return {
+    level, topicId, label: getLabelForTopic(topicId),
+    docSet, childLevel, childTopics, sepAxis,
+    center: framing.center, dist: framing.dist,
+  };
+}
+
+function flyTo(center, dist, pendingTier = null, sepAxis = null) {
   stopCinematic();
   const dir = camera.position.clone().sub(center);
   if (dir.lengthSq() < 1e-6) dir.set(0, 0.25, 1);
   dir.normalize();
+  // View a fork so the two biggest children project apart VERTICALLY on
+  // screen (labels are wide but short, so vertical separation declutters
+  // best): look along up-with-the-axis-component-removed, which makes the
+  // separation axis map to pure screen-y.
+  if (sepAxis) {
+    const cand = new THREE.Vector3(0, 1, 0)
+      .addScaledVector(sepAxis, -sepAxis.y); // up ⊥ axis, in the (up, axis) plane
+    if (cand.lengthSq() > 0.05) {
+      if (cand.dot(dir) < 0) cand.negate(); // stay on the camera's side
+      dir.copy(cand.normalize());
+    } else {
+      // Axis is nearly vertical: any view perpendicular to it works.
+      const perp = dir.clone().addScaledVector(sepAxis, -dir.dot(sepAxis));
+      if (perp.lengthSq() > 1e-4) dir.copy(perp.normalize());
+    }
+  }
   fly.active = true;
   fly.t0 = performance.now();
   fly.dur = 1000;
@@ -546,29 +667,64 @@ function tickFly() {
 }
 
 function drillInto(topicId) {
-  const framing = topicFraming(topicId);
-  if (!framing) return;
-  const label = getLabelForTopic(topicId);
-  const nextTier = Math.min(zoom.tier + 1, zoom.ladder.length - 1);
-  crumbs.push({ topicId, label, tier: nextTier,
-    center: framing.center, dist: framing.dist });
+  // Clicking the region you're already inside: just re-fit the camera —
+  // never push a duplicate crumb.
+  const top = currentScope();
+  if (top && top.level === currentLevel && top.topicId === topicId) {
+    flyTo(top.center, top.dist, null, top.sepAxis);
+    return;
+  }
+
+  const scope = buildScope(currentLevel, topicId);
+  if (!scope) return;
+  crumbs.push(scope);
+  // Drilling clears legend isolation (topic ids are level/scope specific).
+  selectedTopic = null;
   hoverTopic = null;
   labelSystem.setHover(null);
-  flyTo(framing.center, framing.dist, nextTier !== zoom.tier ? nextTier : null);
-  transitionColors(300);
+  const tier = zoom.ladder.indexOf(scope.childLevel);
+  if (scope.childLevel !== currentLevel) {
+    // Level changes mid-flight (via pendingTier -> onLevelChange), which
+    // re-applies scope visuals as the finer labels fade in.
+    flyTo(scope.center, scope.dist, tier, scope.sepAxis);
+    transitionColors(300); // dim the outside immediately, don't wait for it
+    updateSizes();
+  } else {
+    // Bottomed out at this level (usually leaf): isolation-like state —
+    // frame the topic; its points stay hoverable/clickable for detail.
+    zoom.tier = tier;
+    flyTo(scope.center, scope.dist, null);
+    applyScope();
+  }
   renderBreadcrumb();
 }
 
-// index -1 = root ("All"); otherwise fly back to that crumb's framing.
+// index -1 = root ("All"); otherwise pop back into that crumb's scope,
+// restoring its framing and child label set.
 function navigateToCrumb(index) {
   crumbs = crumbs.slice(0, index + 1);
-  if (index < 0) {
+  const scope = currentScope();
+  if (!scope) {
     flyTo(new THREE.Vector3(0, 0, 0), HOME_DIST, 0);
     controls.minDistance = 6;
     controls.maxDistance = 60;
+    if (zoom.ladder[0] === currentLevel) {
+      applyScope(); // no tier change coming
+    } else {
+      transitionColors(300); // un-dim now; the level change lands mid-flight
+      updateSizes();
+    }
   } else {
-    const c = crumbs[index];
-    flyTo(c.center, c.dist, c.tier);
+    const tier = zoom.ladder.indexOf(scope.childLevel);
+    if (scope.childLevel !== currentLevel) {
+      flyTo(scope.center, scope.dist, tier, scope.sepAxis);
+      transitionColors(300);
+      updateSizes();
+    } else {
+      zoom.tier = tier;
+      flyTo(scope.center, scope.dist, null);
+      applyScope();
+    }
   }
   renderBreadcrumb();
 }
@@ -642,9 +798,12 @@ function updateLevelIndicator() {
   document.getElementById('level-indicator').textContent = `${getTopicCount()} topics`;
 }
 
+// Doc counts per topic at the current level; scoped to the drilled region.
 function getTopicCounts() {
+  const scope = currentScope();
   const counts = {};
-  topicLevels.levels[currentLevel].forEach(t => {
+  topicLevels.levels[currentLevel].forEach((t, i) => {
+    if (scope && !scope.docSet.has(i)) return;
     counts[t] = (counts[t] || 0) + 1;
   });
   return counts;
@@ -679,11 +838,14 @@ function updateLegend() {
   const counts = getTopicCounts();
   const labels = topicLabels[currentLevel] || {};
   const spatial = getSpatialColors();
+  const scope = currentScope();
 
-  // Sort topics by count (descending), noise last
+  // Sort topics by count (descending), noise last. While drilled, only the
+  // region's children are listed (isolation composes with the scope).
   const topics = Object.keys(counts)
     .map(Number)
     .filter(t => t !== -1)
+    .filter(t => !scope || scope.childLevel !== currentLevel || scope.childTopics.has(t))
     .sort((a, b) => counts[b] - counts[a]);
 
   const clear = selectedTopic !== null
@@ -1152,9 +1314,12 @@ function pickPoint(px, py) {
   const pos = posAttr.array;
   const w = window.innerWidth, h = window.innerHeight;
   const n = Math.min(pointsMesh.count, positions.length);
+  const scope = currentScope();
   let best = -1, bestD2 = 9 * 9; // 9px grab radius
   for (let i = 0; i < n; i++) {
-    // Dimmed points aren't hoverable while a topic is isolated.
+    // Dimmed points aren't hoverable: outside the drilled region, or outside
+    // an isolated topic.
+    if (scope && !scope.docSet.has(docOrder[i])) continue;
     if (selectedTopic !== null &&
         getTopicForDoc(docOrder[i]) !== selectedTopic) continue;
     const x = pos[i * 3], y = pos[i * 3 + 1], z = pos[i * 3 + 2];
@@ -1333,6 +1498,9 @@ async function main() {
     get zoom() { return zoom; },
     get labels() { return labelSystem; },
     get crumbs() { return crumbs; },
+    get scope() { return currentScope(); },
+    get colAttr() { return colAttr; },
+    get docOrder() { return docOrder; },
     get fly() { return fly; },
     get hoverTopic() { return hoverTopic; },
     drill(topicId) { drillInto(topicId); },

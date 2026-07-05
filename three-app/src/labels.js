@@ -108,7 +108,7 @@ export function createLabelSystem(scene) {
       batched.setOpacityAt(m.memberId, 0);
     }
 
-    const group = { batched, members, fade: 0, fadeTarget: 0, broad };
+    const group = { batched, members, fade: 0, fadeTarget: 0, broad, scope: null };
     groups[level] = group;
     scene.add(batched);
     return group;
@@ -131,6 +131,8 @@ export function createLabelSystem(scene) {
     const candidates = [];
 
     for (const m of g.members) {
+      // Drill scope: only the entered region's children may label themselves.
+      if (g.scope && !g.scope.has(m.topicId)) { m.target = 0; m.rect = null; continue; }
       _v.copy(m.pos).applyMatrix4(camera.matrixWorldInverse);
       if (_v.z >= -0.01) { m.target = 0; m.rect = null; continue; }
       const dist = -_v.z;
@@ -231,6 +233,7 @@ export function createLabelSystem(scene) {
     let best = null;
     for (const m of g.members) {
       if (!m.rect || m.o < 0.25) continue;
+      if (g.scope && !g.scope.has(m.topicId)) continue;
       const r = m.rect;
       if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
         if (!best || m.count > best.count) best = m;
@@ -241,6 +244,11 @@ export function createLabelSystem(scene) {
 
   function setHighlight(topicId) { highlight = topicId; }
   function setHover(topicId) { hovered = topicId; }
+  // Restrict a level's labels to a Set of topic ids (null = all). Scope lives
+  // on the group, so a level fading out keeps its old scope while it goes.
+  function setScope(level, topicIdSet) {
+    if (groups[level]) groups[level].scope = topicIdSet || null;
+  }
 
-  return { buildLevel, setLevel, setHighlight, setHover, labelAt, update, groups };
+  return { buildLevel, setLevel, setHighlight, setHover, setScope, labelAt, update, groups };
 }
