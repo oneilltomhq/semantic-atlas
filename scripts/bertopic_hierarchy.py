@@ -20,6 +20,7 @@ Usage:
 
 import json
 import time
+import os
 import argparse
 import numpy as np
 from pathlib import Path
@@ -33,7 +34,9 @@ from sklearn.feature_extraction.text import CountVectorizer
 from umap import UMAP
 import hdbscan
 
-DATA_DIR = Path("/app/data")
+# Repo-relative path (override with env var). No more hardcoded /app/... .
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = Path(os.environ.get("SEMANTIC_ATLAS_DATA", REPO_ROOT / "data"))
 
 # Slider levels to precompute (number of topics)
 SLIDER_LEVELS = [10, 15, 20, 30, 50, 75, 100]

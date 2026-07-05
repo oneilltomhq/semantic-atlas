@@ -3,7 +3,11 @@ import { defineConfig } from 'vite';
 export default defineConfig({
   server: {
     host: '0.0.0.0',
-    port: 5173,
+    // Distinctive port (away from the default 5173) so it never collides with
+    // other Vite projects. strictPort makes Vite fail loudly if it's taken,
+    // instead of silently bumping to the next free port.
+    port: 5280,
+    strictPort: true,
     fs: {
       strict: false
     }

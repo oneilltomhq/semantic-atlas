@@ -2,7 +2,7 @@
 
 3D visualization of your AI conversation history using WebGPU, clustered via BERTopic embeddings.
 
-Import your ChatGPT, Claude, or Gemini GDPR exports. Conversations are embedded, clustered by topic, and rendered as an explorable 3D point cloud where semantic similarity equals spatial proximity. All processing happens locally.
+Import your ChatGPT or Claude GDPR exports. Conversations are embedded, clustered by topic, and rendered as an explorable 3D point cloud where semantic similarity equals spatial proximity. All processing happens locally.
 
 ## Features
 

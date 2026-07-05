@@ -50,8 +50,23 @@ async function loadData() {
     cards[c.id] = c;
   });
 
-  // Set initial level to something visible (not too many topics)
-  currentLevel = '50';
+  // Pick an initial granularity from whatever levels this dataset actually has.
+  // (Levels >= the leaf topic count are skipped by the pipeline, so e.g. a small
+  // dataset may have no '50' level. Choose the available level closest to ~50.)
+  currentLevel = pickDefaultLevel(topicLevels.level_order, 50);
+}
+
+function pickDefaultLevel(levelOrder, target) {
+  const numeric = levelOrder.filter(l => l !== 'leaf').map(Number);
+  if (numeric.length === 0) return 'leaf';
+  return String(numeric.reduce((a, b) =>
+    Math.abs(b - target) < Math.abs(a - target) ? b : a));
+}
+
+function leafTopicCount() {
+  const topics = new Set(topicLevels.levels.leaf);
+  topics.delete(-1);
+  return topics.size;
 }
 
 function getTopicForDoc(docIndex) {
@@ -250,12 +265,17 @@ function createUI() {
   // Slider container
   const sliderContainer = document.createElement('div');
   sliderContainer.id = 'slider-container';
+  // Slider index is reversed (right = more detail), so the initial value must be
+  // mirrored too. broadLevel is the coarsest level; the detailed end is the leaf count.
+  const broadLevel = topicLevels.level_order[topicLevels.level_order.length - 1];
+  const initialIdx = topicLevels.level_order.length - 1
+    - topicLevels.level_order.indexOf(currentLevel);
   sliderContainer.innerHTML = `
-    <div id="slider-label">50 Topics</div>
-    <input type="range" id="level-slider" min="0" max="${topicLevels.level_order.length - 1}" value="${topicLevels.level_order.indexOf('50')}" />
+    <div id="slider-label">${currentLevel === 'leaf' ? 'Max Detail' : currentLevel + ' Topics'}</div>
+    <input type="range" id="level-slider" min="0" max="${topicLevels.level_order.length - 1}" value="${initialIdx}" />
     <div id="slider-range">
-      <span>Broad (10)</span>
-      <span>Detailed (${topicLevels.level_order[0] === 'leaf' ? '113' : topicLevels.level_order[0]})</span>
+      <span>Broad (${broadLevel})</span>
+      <span>Detailed (${leafTopicCount()})</span>
     </div>
   `;
   document.body.appendChild(sliderContainer);
@@ -270,7 +290,7 @@ function createUI() {
   // Info panel
   const info = document.createElement('div');
   info.id = 'info';
-  info.innerHTML = `<h2>Conversation Explorer</h2><p>5,155 AI conversations</p><p>Drag slider to change topic granularity</p>`;
+  info.innerHTML = `<h2>Conversation Explorer</h2><p>${positions.length.toLocaleString()} AI conversations</p><p>Drag slider to change topic granularity</p>`;
   document.body.appendChild(info);
 
   // Detail panel

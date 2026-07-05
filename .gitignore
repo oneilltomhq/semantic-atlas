@@ -1,7 +1,14 @@
 legacy/
 data/
+
+# raw conversation exports — never commit your data
+imports/*
+!imports/README.md
+
 node_modules/
 dist/
+.venv/
+__pycache__/
 *.npy
 *.env
 *.jsonl

@@ -6,14 +6,18 @@ Improved embedding + clustering pipeline:
 - 2D/3D UMAP only for visualization
 """
 
+import os
 import json
 import time
+import hashlib
 import numpy as np
 from pathlib import Path
-from sentence_transformers import SentenceTransformer
-import umap
-import hdbscan
-from sklearn.neighbors import NearestNeighbors
+
+# Heavy ML deps (sentence_transformers, umap, hdbscan, sklearn) are imported lazily
+# inside main(), so this module loads with just numpy and the pure helpers below
+# stay unit-testable without the full ML stack installed.
+
+MODEL_NAME = "nomic-ai/nomic-embed-text-v2-moe"
 
 # Chunk embedding config
 BATCH_SIZE = 32
@@ -31,7 +35,42 @@ UMAP_VIZ_MIN_DIST = 0.1  # Spread out for viz
 
 K_NEIGHBORS = 10
 
-DATA_DIR = Path("/app/data")
+# Repo-relative path (override with env var). No more hardcoded /app/... .
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = Path(os.environ.get("SEMANTIC_ATLAS_DATA", REPO_ROOT / "data"))
+
+
+def hash_text(text: str) -> str:
+    """Stable hash of chunk text — the embedding cache key."""
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+
+def load_embedding_cache(data_dir: Path, model_name: str) -> dict:
+    """Load the per-chunk embedding cache as {text_hash: vector}.
+
+    Returns empty if absent or built with a different model (vectors wouldn't match).
+    """
+    npy = data_dir / "embedding_cache.npy"
+    meta = data_dir / "embedding_cache.json"
+    if not (npy.exists() and meta.exists()):
+        return {}
+    info = json.loads(meta.read_text())
+    if info.get("model") != model_name:
+        print(f"  Cache was built with {info.get('model')!r}, need {model_name!r} — ignoring it")
+        return {}
+    vecs = np.load(npy)
+    return dict(zip(info["hashes"], vecs))
+
+
+def save_embedding_cache(data_dir: Path, model_name: str, cache: dict) -> None:
+    hashes = list(cache.keys())
+    vecs = np.array([cache[h] for h in hashes], dtype=np.float32)
+    np.save(data_dir / "embedding_cache.npy", vecs)
+    (data_dir / "embedding_cache.json").write_text(json.dumps({
+        "model": model_name,
+        "dim": int(vecs.shape[1]) if vecs.size else 0,
+        "hashes": hashes,
+    }))
 
 
 def load_jsonl(path: Path) -> list[dict]:
@@ -126,39 +165,40 @@ def main():
     card_ids = [c['id'] for c in cards]
     print(f"Loaded {len(cards)} cards")
     
-    # Prepare texts with nomic prefix
-    chunk_texts = [f"search_document: {c['chunk_text']}" for c in chunks]
     chunk_to_card = [c['id'] for c in chunks]
     
-    # 2. Embed chunks
+    # 2. Embed chunks — cached by content hash, so only new/changed chunks are embedded
     print("\n" + "=" * 60)
-    print("STEP 2: Embedding chunks with nomic-embed-text-v2-moe")
+    print(f"STEP 2: Embedding chunks with {MODEL_NAME}")
     print("=" * 60)
-    
-    chunk_embeddings_path = DATA_DIR / "chunk_embeddings_v2.npy"
-    if chunk_embeddings_path.exists():
-        print(f"Loading existing chunk embeddings from {chunk_embeddings_path}")
-        chunk_embeddings = np.load(chunk_embeddings_path)
-        print(f"Shape: {chunk_embeddings.shape}")
-    else:
-        model = SentenceTransformer(
-            "nomic-ai/nomic-embed-text-v2-moe", 
-            trust_remote_code=True
-        )
-        
+
+    hashes = [hash_text(c["chunk_text"]) for c in chunks]
+    cache = load_embedding_cache(DATA_DIR, MODEL_NAME)
+    missing = [i for i, h in enumerate(hashes) if h not in cache]
+    print(f"{len(chunks)} chunks: {len(chunks) - len(missing)} cached, {len(missing)} to embed")
+
+    if missing:
+        from sentence_transformers import SentenceTransformer
+        model = SentenceTransformer(MODEL_NAME, trust_remote_code=True)
+
+        texts = [f"search_document: {chunks[i]['chunk_text']}" for i in missing]
         embed_start = time.time()
-        chunk_embeddings = model.encode(
-            chunk_texts, 
-            show_progress_bar=True, 
+        new_vecs = model.encode(
+            texts,
+            show_progress_bar=True,
             batch_size=BATCH_SIZE,
-            normalize_embeddings=True  # L2 normalize
+            normalize_embeddings=True,  # L2 normalize
         )
-        embed_time = time.time() - embed_start
-        print(f"Embedding took {embed_time/60:.1f} minutes")
-        print(f"Shape: {chunk_embeddings.shape}")
-        
-        np.save(chunk_embeddings_path, chunk_embeddings.astype(np.float32))
-        print(f"Saved to {chunk_embeddings_path}")
+        print(f"Embedding took {(time.time() - embed_start) / 60:.1f} minutes")
+
+        for j, i in enumerate(missing):
+            cache[hashes[i]] = np.asarray(new_vecs[j], dtype=np.float32)
+        save_embedding_cache(DATA_DIR, MODEL_NAME, cache)
+        print(f"Cache now holds {len(cache)} chunk embeddings")
+
+    # Assemble chunk embeddings in current chunk order from the cache
+    chunk_embeddings = np.array([cache[h] for h in hashes], dtype=np.float32)
+    print(f"Shape: {chunk_embeddings.shape}")
     
     # 3. Pool to card-level
     print("\n" + "=" * 60)
@@ -181,6 +221,7 @@ def main():
     print(f"STEP 4: UMAP {UMAP_CLUSTER_DIM}D for clustering")
     print("=" * 60)
     
+    import umap
     umap_start = time.time()
     reducer_cluster = umap.UMAP(
         n_neighbors=UMAP_N_NEIGHBORS,
@@ -197,6 +238,7 @@ def main():
     print(f"STEP 5: HDBSCAN clustering on {UMAP_CLUSTER_DIM}D UMAP")
     print("=" * 60)
     
+    import hdbscan
     cluster_start = time.time()
     clusterer = hdbscan.HDBSCAN(
         min_cluster_size=HDBSCAN_MIN_CLUSTER_SIZE,
@@ -239,6 +281,7 @@ def main():
     print("STEP 7: Computing k-nearest neighbors")
     print("=" * 60)
     
+    from sklearn.neighbors import NearestNeighbors
     nn = NearestNeighbors(n_neighbors=K_NEIGHBORS + 1, metric="cosine")
     nn.fit(card_embeddings)
     distances, indices = nn.kneighbors(card_embeddings)
@@ -278,7 +321,7 @@ def main():
     print("=" * 60)
     print(f"Total time: {total_time/60:.1f} minutes")
     print(f"\nOutputs in {DATA_DIR}:")
-    print(f"  - chunk_embeddings_v2.npy  ({chunk_embeddings.nbytes / 1024 / 1024:.1f}MB)")
+    print(f"  - embedding_cache.npy      (reused across runs; {len(cache)} chunk vectors)")
     print(f"  - embeddings_v2.npy        ({card_embeddings.nbytes / 1024 / 1024:.1f}MB)")
     print(f"  - umap_2d_v2.jsonl")
     print(f"  - neighbors_v2.jsonl       (k={K_NEIGHBORS})")
