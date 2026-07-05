@@ -186,6 +186,9 @@ async function init() {
   controls.dollySpeed = 0.5;
   controls.truckSpeed = 1.0;
   controls.dollyToCursor = true; // zoom toward the pointer, map-style
+  // At the minDistance floor the wheel keeps working: the target gets pushed
+  // forward instead, so you dolly THROUGH a cluster rather than hitting a wall.
+  controls.infinityDolly = true;
   controls.minDistance = 6;
   controls.maxDistance = 60;
   // Keep the camera off the poles: a grab during a setLookAt flight composes
