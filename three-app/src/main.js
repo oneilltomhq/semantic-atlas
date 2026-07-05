@@ -1,11 +1,15 @@
 import * as THREE from 'three/webgpu';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import CameraControls from 'camera-controls';
 import { instancedBufferAttribute, uniform, uv, vec4, smoothstep, float, positionView, clamp } from 'three/tsl';
 import { createLabelSystem } from './labels.js';
+
+CameraControls.install({ THREE }); // three/webgpu re-exports the core classes it needs
 
 const BASE_SIZE = 0.15;      // world size of a point at rest
 const SELECTED_SIZE = 0.26;  // isolated-topic points swell for easier clicking
 const HOME_DIST = 30;        // root framing distance
+const BASE_SMOOTH = 0.25;    // camera-controls smoothTime for free control
+const FLY_SMOOTH = 0.6;      // slower smoothTime during setLookAt flights (~1s feel)
 
 let scene, camera, renderer, controls;
 let pointsMesh = null;   // THREE.Sprite rendering all docs as instanced quads
@@ -39,9 +43,10 @@ let zoom = { ladder: [], thresholds: [24, 14, 8], tier: 0, hysteresis: 0.1, pinn
 // themselves, and the camera framing. Empty = root ("All", global behavior).
 let crumbs = [];
 let hoverTopic = null;   // topic under the cursor via its label rect
-// Eased, interruption-safe camera fly (label click / breadcrumb).
-let fly = { active: false, t0: 0, dur: 1000, fromPos: null, toPos: null,
-            fromTarget: null, toTarget: null, pendingTier: null };
+// Camera fly (label click / breadcrumb): the transition itself is a
+// camera-controls setLookAt; this state just tracks the in-flight tier swap
+// and lets a user grab cut the flight short honestly.
+let fly = { active: false, t0: 0, pendingTier: null };
 let uPointBoost;         // points swell as the camera closes in
 let dragOrigin = { x: 0, y: 0 }; // suppress click-drill after a drag
 
@@ -173,14 +178,21 @@ async function init() {
 
   // Free controls are demoted: damped, slow, distance-clamped around the
   // current framing. Click-drill (labels/breadcrumb) is the intended path.
-  controls = new OrbitControls(camera, renderer.domElement);
-  controls.enableDamping = true;
-  controls.dampingFactor = 0.08;
-  controls.rotateSpeed = 0.55;
-  controls.zoomSpeed = 0.5;
-  controls.panSpeed = 0.5;
+  controls = new CameraControls(camera, renderer.domElement);
+  controls.smoothTime = BASE_SMOOTH;
+  controls.draggingSmoothTime = 0.1;
+  controls.azimuthRotateSpeed = 0.55;
+  controls.polarRotateSpeed = 0.55;
+  controls.dollySpeed = 0.5;
+  controls.truckSpeed = 1.0;
+  controls.dollyToCursor = true; // zoom toward the pointer, map-style
   controls.minDistance = 6;
   controls.maxDistance = 60;
+  // Keep the camera off the poles: a grab during a setLookAt flight composes
+  // drag deltas with the in-flight spherical goal and can otherwise park the
+  // camera at polar 0 — which also degenerates the cinematic orbit's radius.
+  controls.minPolarAngle = 0.15;
+  controls.maxPolarAngle = Math.PI - 0.15;
 
   window.addEventListener('resize', onResize);
   renderer.domElement.addEventListener('mousemove', onMouseMove);
@@ -192,7 +204,10 @@ async function init() {
     }
     if (e.key === 'Escape') onEscape();
   });
-  // Grabbing the mouse hands the camera back to the user.
+  // Grabbing the mouse hands the camera back to the user (camera-controls
+  // lets the drag take over the in-flight transition natively; we just settle
+  // the pending tier). Wheel doesn't emit controlstart, so keep pointerdown too.
+  controls.addEventListener('controlstart', () => { stopCinematic(); cancelFly(); });
   renderer.domElement.addEventListener('pointerdown', (e) => {
     stopCinematic();
     cancelFly();
@@ -423,7 +438,7 @@ function setupSemanticZoom() {
   zoom.ladder = ladder;
   zoom.thresholds = zoom.thresholds.slice(0, ladder.length - 1);
 
-  const d = camera.position.distanceTo(controls.target);
+  const d = controls.distance;
   zoom.tier = 0;
   while (zoom.tier < ladder.length - 1 && d < zoom.thresholds[zoom.tier]) zoom.tier++;
   onLevelChange(ladder[zoom.tier]);
@@ -435,7 +450,7 @@ function tickSemanticZoom() {
   // disabled entirely (wheel/drag stay free within the framing clamps) and
   // re-arms only back at root.
   if (crumbs.length > 0) return;
-  const d = camera.position.distanceTo(controls.target);
+  const d = controls.distance;
 
   const h = zoom.hysteresis;
   let t = zoom.tier;
@@ -625,45 +640,39 @@ function flyTo(center, dist, pendingTier = null, sepAxis = null) {
   }
   fly.active = true;
   fly.t0 = performance.now();
-  fly.dur = 1000;
-  fly.fromPos = camera.position.clone();
-  fly.toPos = center.clone().addScaledVector(dir, dist);
-  fly.fromTarget = controls.target.clone();
-  fly.toTarget = center.clone();
   fly.pendingTier = pendingTier;
-  controls.enabled = false;
   // Clamp free zoom around the new framing so the user can't tumble away.
   controls.minDistance = Math.max(1.5, dist * 0.3);
   controls.maxDistance = dist * 2.4;
+  controls.smoothTime = FLY_SMOOTH;
+  const to = center.clone().addScaledVector(dir, dist);
+  const started = fly.t0;
+  controls.setLookAt(to.x, to.y, to.z, center.x, center.y, center.z, true)
+    .then(() => { if (fly.active && fly.t0 === started) cancelFly(); });
 }
 
+// Ends the flight state (the camera transition itself either finished or was
+// taken over by the user's grab). A grab mid-flight keeps the descend honest:
+// apply the pending tier now.
 function cancelFly() {
   if (!fly.active) return;
   fly.active = false;
-  // A grab mid-flight keeps the descend honest: apply the pending tier now.
+  controls.smoothTime = BASE_SMOOTH;
   if (fly.pendingTier !== null) { setTier(fly.pendingTier); fly.pendingTier = null; }
-  controls.enabled = true;
-  controls.target.copy(fly.toTarget);
-  controls.update();
 }
 
 function tickFly() {
   if (!fly.active) return;
-  const t = Math.min(1, (performance.now() - fly.t0) / fly.dur);
-  const e = t * t * (3 - 2 * t);
-  camera.position.lerpVectors(fly.fromPos, fly.toPos, e);
-  controls.target.lerpVectors(fly.fromTarget, fly.toTarget, e);
-  camera.lookAt(controls.target);
+  const elapsed = performance.now() - fly.t0;
   // Descend mid-flight so the finer level fades in as the cluster fills the view.
-  if (t > 0.45 && fly.pendingTier !== null) {
+  if (elapsed > 450 && fly.pendingTier !== null) {
     setTier(fly.pendingTier);
     fly.pendingTier = null;
   }
-  if (t >= 1) {
-    fly.active = false;
-    controls.enabled = true;
-    controls.update();
-  }
+  // The transition's rest promise can drag on for seconds if a wheel nudges
+  // the goal mid-flight (damped tail); settle the flight state on a deadline
+  // so smoothTime and semantic zoom don't stay parked.
+  if (elapsed > 1500) cancelFly();
 }
 
 function drillInto(topicId) {
@@ -1412,9 +1421,9 @@ function stopCinematic() {
   if (!cine.active) return;
   cine.active = false;
   controls.enabled = true;
-  // Resync OrbitControls to the camera's new position.
-  controls.target.set(0, 0, 0);
-  controls.update();
+  // Resync controls to the camera's new position.
+  const p = camera.position;
+  controls.setLookAt(p.x, p.y, p.z, 0, 0, 0, false);
 }
 
 function tickCinematic() {
@@ -1456,7 +1465,7 @@ function tickPointPresence() {
   if (!pointsMesh) return;
   uPxScale.value = window.innerHeight /
     (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) * 0.5));
-  const d = camera.position.distanceTo(controls.target);
+  const d = controls.distance;
   const t = 1 - Math.min(1, Math.max(0, (d - 5) / 15)); // 1 near, 0 far
   const e = t * t * (3 - 2 * t);
   uPointBoost.value = 1 + 1.9 * e;
@@ -1470,7 +1479,9 @@ function animate() {
   tickPlayback();
   tickCinematic();
   tickFly();
-  if (!cine.active && !fly.active) controls.update();
+  // camera-controls drives its own setLookAt flights; only the manual
+  // cinematic orbit moves the camera behind its back.
+  if (!cine.active) controls.update(dt);
   tickSemanticZoom();
   tickColorAnim();
   tickPointPresence();
@@ -1505,7 +1516,7 @@ async function main() {
     get hoverTopic() { return hoverTopic; },
     drill(topicId) { drillInto(topicId); },
     up() { upOneLevel(); },
-    setDist(d) { camera.position.setLength(d); controls.update(); },
+    setDist(d) { controls.dollyTo(d, false); },
   };
 }
 
