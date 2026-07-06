@@ -1,15 +1,23 @@
 import * as THREE from 'three/webgpu';
 import CameraControls from 'camera-controls';
 import { instancedBufferAttribute, uniform, uv, vec4, smoothstep, float, positionView, clamp } from 'three/tsl';
-import { createLabelSystem } from './labels.js';
+import { createLabelSystem, ensureLabelFont } from './labels.js';
 
 CameraControls.install({ THREE }); // three/webgpu re-exports the core classes it needs
 
 const BASE_SIZE = 0.15;      // world size of a point at rest
 const SELECTED_SIZE = 0.26;  // isolated-topic points swell for easier clicking
-const HOME_DIST = 30;        // root framing distance
 const BASE_SMOOTH = 0.25;    // camera-controls smoothTime for free control
 const FLY_SMOOTH = 0.6;      // slower smoothTime during setLookAt flights (~1s feel)
+const TIER_DIST_RATIO = 0.62;     // each finer root tier frames this much closer
+const ROOT_TIER_MAX = 1;          // root shows overview tiers only: the camera
+                                  // never enters the cloud without a subject —
+                                  // finer levels exist only inside a drill scope
+const IDLE_AZIMUTH_SPEED = 0.055; // rad/s idle orbit — one lap every ~2 minutes
+const IDLE_POLAR_AMP = 0.06;      // slow vertical breathing riding the lap
+const IDLE_POLAR_SPEED = 0.11;    // rad/s phase speed of the breathing
+const WHEEL_STEP = 100;           // accumulated deltaY per discrete nav step
+const WHEEL_COOLDOWN_MS = 500;    // min gap between steps: one flick, one rung
 
 let scene, camera, renderer, controls;
 let pointsMesh = null;   // THREE.Sprite rendering all docs as instanced quads
@@ -33,10 +41,11 @@ let timeMin = 0, timeMax = 1;
 let playback = { active: false, start: 0, durationMs: 20000 };
 // Cinematic camera: elliptical orbit with a slow vertical bob ('r' to toggle).
 let cine = { active: false, theta: 0, a: 30, b: 22, y0: 0, bob: 4, speed: 0.12, last: 0 };
-// Semantic zoom: camera distance picks the hierarchy level (broad far away,
-// fine up close), with hysteresis so the level doesn't flap at boundaries.
-// Isolating a topic pins the level until the selection is cleared.
-let zoom = { ladder: [], thresholds: [24, 14, 8], tier: 0, hysteresis: 0.1, pinned: false };
+// Semantic zoom is DISCRETE: the wheel steps the tier ladder (and drills),
+// each rung is a shot with its own framing distance, and the level is a
+// function of navigation state — never of raw camera distance — so labels
+// and framing cannot drift out of sync. `home` is the root shot.
+let zoom = { ladder: [], tier: 0, pinned: false, home: null, tierDist: [] };
 // Click-drill navigation: drilling ENTERS a region. Each crumb is a full
 // scope: the region's member docs, the finer level where it genuinely forks
 // (tier-skipping past non-forks), the child topics allowed to label
@@ -108,10 +117,10 @@ function getTopicForDoc(docIndex) {
 // Gamut-style spatial colors: hue = azimuth of the topic centroid around the
 // cloud center, lightness = centroid height. Semantically-near topics land on
 // near hues, so color flows coherently across the space.
-function getSpatialColors() {
-  if (spatialColorCache[currentLevel]) return spatialColorCache[currentLevel];
+function getSpatialColors(level = currentLevel) {
+  if (spatialColorCache[level]) return spatialColorCache[level];
 
-  const assignments = topicLevels.levels[currentLevel];
+  const assignments = topicLevels.levels[level];
   const sums = {};
   let cx = 0, cy = 0, cz = 0;
   positions.forEach((p, i) => {
@@ -133,7 +142,7 @@ function getSpatialColors() {
     const light = 0.5 + 0.2 * (y / maxY);
     colors[t] = new THREE.Color().setHSL(hue, 0.72, light);
   });
-  spatialColorCache[currentLevel] = colors;
+  spatialColorCache[level] = colors;
   return colors;
 }
 
@@ -176,21 +185,21 @@ async function init() {
 
   await renderer.init();
 
-  // Free controls are demoted: damped, slow, distance-clamped around the
-  // current framing. Click-drill (labels/breadcrumb) is the intended path.
+  // The camera is a shot machine, not a free camera. Drag orbits around the
+  // current subject (rebasing the idle orbit), the wheel steps the level /
+  // drill ladder discretely (see onWheel), and dolly/truck don't exist —
+  // distance and target are owned by shot flights, so the camera is always
+  // looking at the data at a framing some state chose on purpose.
   controls = new CameraControls(camera, renderer.domElement);
   controls.smoothTime = BASE_SMOOTH;
   controls.draggingSmoothTime = 0.1;
   controls.azimuthRotateSpeed = 0.55;
   controls.polarRotateSpeed = 0.55;
-  controls.dollySpeed = 0.5;
-  controls.truckSpeed = 1.0;
-  controls.dollyToCursor = true; // zoom toward the pointer, map-style
-  // At the minDistance floor the wheel keeps working: the target gets pushed
-  // forward instead, so you dolly THROUGH a cluster rather than hitting a wall.
-  controls.infinityDolly = true;
-  controls.minDistance = 6;
-  controls.maxDistance = 60;
+  controls.mouseButtons.wheel = CameraControls.ACTION.NONE;
+  controls.mouseButtons.middle = CameraControls.ACTION.NONE;
+  controls.mouseButtons.right = CameraControls.ACTION.NONE;
+  controls.touches.two = CameraControls.ACTION.NONE;
+  controls.touches.three = CameraControls.ACTION.NONE;
   // Keep the camera off the poles: a grab during a setLookAt flight composes
   // drag deltas with the in-flight spherical goal and can otherwise park the
   // camera at polar 0 — which also degenerates the cinematic orbit's radius.
@@ -198,6 +207,7 @@ async function init() {
   controls.maxPolarAngle = Math.PI - 0.15;
 
   window.addEventListener('resize', onResize);
+  renderer.domElement.addEventListener('wheel', onWheel, { passive: false });
   renderer.domElement.addEventListener('mousemove', onMouseMove);
   renderer.domElement.addEventListener('click', onClick);
   renderer.domElement.addEventListener('dblclick', onDblClick);
@@ -409,6 +419,7 @@ function computeLabelAnchors(level) {
   }
 
   const labels = topicLabels[level] || {};
+  const colors = getSpatialColors(level);
   return Object.entries(acc).map(([tStr, s]) => {
     const t = Number(tStr);
     const cx = s[0] / s[3], cy = s[1] / s[3], cz = s[2] / s[3];
@@ -423,13 +434,15 @@ function computeLabelAnchors(level) {
       topicId: t,
       label: labels[t] || `Topic ${t}`,
       count: s[3],
+      color: colors[t] || null,
       position: new THREE.Vector3(bx, by, bz),
     };
   });
 }
 
 // Build the zoom ladder (broad -> fine) from whatever levels this dataset
-// has: roughly 10 / 20 / 50 topics, then the leaf level.
+// has (roughly 10 / 20 / 50 topics, then leaf), give every rung a shot
+// distance derived from the data's own bounds, and open on the widest rung.
 function setupSemanticZoom() {
   const numeric = topicLevels.level_order.filter(l => l !== 'leaf');
   const ladder = [];
@@ -439,30 +452,87 @@ function setupSemanticZoom() {
   }
   ladder.push('leaf');
   zoom.ladder = ladder;
-  zoom.thresholds = zoom.thresholds.slice(0, ladder.length - 1);
 
-  const d = controls.distance;
+  const b = layoutBounds();
+  zoom.home = { center: b.center, dist: fitDist(b.radius, 48) };
+  zoom.tierDist = ladder.map((_, t) =>
+    Math.max(6.5, zoom.home.dist * Math.pow(TIER_DIST_RATIO, t)));
+
   zoom.tier = 0;
-  while (zoom.tier < ladder.length - 1 && d < zoom.thresholds[zoom.tier]) zoom.tier++;
-  onLevelChange(ladder[zoom.tier]);
+  onLevelChange(ladder[0]);
+  const eye = b.center.clone()
+    .addScaledVector(new THREE.Vector3(0, 0.22, 1).normalize(), zoom.home.dist);
+  controls.setLookAt(eye.x, eye.y, eye.z, b.center.x, b.center.y, b.center.z, false);
 }
 
-function tickSemanticZoom() {
-  if (zoom.pinned || fly.active || zoom.ladder.length === 0) return;
-  // While drilled, the drill path owns the level: distance-based switching is
-  // disabled entirely (wheel/drag stay free within the framing clamps) and
-  // re-arms only back at root.
-  if (crumbs.length > 0) return;
-  const d = controls.distance;
+// The wheel is discrete navigation, not a dolly: scroll down = one rung
+// deeper (next root tier, else drill into the hovered region), scroll up =
+// one rung out. An accumulator turns flicks into steps; the cooldown makes
+// one flick mean one rung even on fast trackpads.
+let wheelNav = { acc: 0, lastAt: 0, lockUntil: 0 };
 
-  const h = zoom.hysteresis;
-  let t = zoom.tier;
-  while (t < zoom.ladder.length - 1 && d < zoom.thresholds[t] * (1 - h)) t++;
-  while (t > 0 && d > zoom.thresholds[t - 1] * (1 + h)) t--;
-  if (t !== zoom.tier) {
-    zoom.tier = t;
-    onLevelChange(zoom.ladder[t]);
+function onWheel(e) {
+  e.preventDefault();
+  const now = performance.now();
+  if (now - wheelNav.lastAt > 250) wheelNav.acc = 0; // stale partial flick
+  wheelNav.lastAt = now;
+  if (now < wheelNav.lockUntil) return;
+  wheelNav.acc += e.deltaY;
+  if (Math.abs(wheelNav.acc) < WHEEL_STEP) return;
+  const deeper = wheelNav.acc < 0;
+  wheelNav.acc = 0;
+  wheelNav.lockUntil = now + WHEEL_COOLDOWN_MS;
+  if (deeper) stepDeeper(); else stepOut();
+}
+
+// What a "go deeper" step should enter: a hovered label wins, else the
+// topic of a hovered point.
+function hoverDrillTarget() {
+  if (hoverTopic !== null) return hoverTopic;
+  if (hoveredIndex >= 0) return getTopicForDoc(hoveredIndex);
+  return null;
+}
+
+function stepDeeper() {
+  stopCinematic();
+  if (crumbs.length === 0 && zoom.tier < ROOT_TIER_MAX) {
+    setShotTier(zoom.tier + 1);
+    return;
   }
+  // Past the overview tiers, deeper ALWAYS means narrower: drill into the
+  // hovered region (or do nothing) — never descend into the whole cloud.
+  const t = hoverDrillTarget();
+  if (t !== null && t !== -1) drillInto(t);
+}
+
+function stepOut() {
+  stopCinematic();
+  upOneLevel();
+}
+
+// A root tier change is a shot: swap the level now (the label gate sequences
+// the handoff) and fly to that rung's framing of the whole cloud.
+function setShotTier(t) {
+  t = Math.max(0, Math.min(ROOT_TIER_MAX, t));
+  if (t === zoom.tier) return;
+  setTier(t);
+  flyTo(zoom.home.center, zoom.tierDist[t], null);
+}
+
+// The camera never sits still: a perpetual slow orbit around the current
+// subject, fed THROUGH camera-controls as per-frame goal deltas — a drag
+// composes with it (rebases the lap) instead of killing it, and the orbit
+// carries on from wherever the user lets go. Flights compose too: the goal
+// keeps creeping while setLookAt damps toward it.
+let idlePhase = 0;
+
+function tickIdleOrbit(dt) {
+  if (cine.active) return; // the showcase orbit owns the camera outright
+  idlePhase += IDLE_POLAR_SPEED * dt;
+  controls.rotate(
+    IDLE_AZIMUTH_SPEED * dt,
+    IDLE_POLAR_AMP * IDLE_POLAR_SPEED * Math.cos(idlePhase) * dt,
+    true);
 }
 
 function ensureLabels(level) {
@@ -486,8 +556,13 @@ function applyScope() {
   updateLegend();
   ensureLabels(currentLevel);
   if (labelSystem) {
+    // Bottomed-out scope: the only label left would be the region's own
+    // name, which the breadcrumb already shows — and it would sit right on
+    // top of the conversations the user came here to pick. No labels.
+    const bottomed = scope && scope.childLevel === scope.level;
     labelSystem.setScope(currentLevel,
-      scope && scope.childLevel === currentLevel ? scope.childTopics : null);
+      bottomed ? new Set()
+        : scope && scope.childLevel === currentLevel ? scope.childTopics : null);
     labelSystem.setHighlight(selectedTopic);
   }
 }
@@ -519,31 +594,41 @@ function setTier(t) {
   if (zoom.ladder[t] !== currentLevel) onLevelChange(zoom.ladder[t]);
 }
 
-// Camera framing (bounding sphere, fit with margin) of a doc set.
-function scopeFraming(docSet) {
+// Layout provider seam: bounds of the ACTIVE layout for a doc set (null =
+// every doc). Per-level re-layout will swap what posAttr holds; framing and
+// anchors read the live buffer through here, never the raw positions.
+function layoutBounds(docSet = null) {
   const pos = posAttr.array;
   let cx = 0, cy = 0, cz = 0, n = 0;
   for (let i = 0; i < docOrder.length; i++) {
-    if (!docSet.has(docOrder[i])) continue;
+    if (docSet && !docSet.has(docOrder[i])) continue;
     cx += pos[i * 3]; cy += pos[i * 3 + 1]; cz += pos[i * 3 + 2]; n++;
   }
   if (!n) return null;
   cx /= n; cy /= n; cz /= n;
-  // Robust radius: a straggler doc shouldn't zoom the whole region out, so
-  // fit the 92nd-percentile distance (with extra margin) instead of the max.
+  // Robust radius: a straggler doc shouldn't zoom the whole shot out, so
+  // take the 92nd-percentile distance instead of the max.
   const d2s = [];
   for (let i = 0; i < docOrder.length; i++) {
-    if (!docSet.has(docOrder[i])) continue;
+    if (docSet && !docSet.has(docOrder[i])) continue;
     const dx = pos[i * 3] - cx, dy = pos[i * 3 + 1] - cy, dz = pos[i * 3 + 2] - cz;
     d2s.push(dx * dx + dy * dy + dz * dz);
   }
   d2s.sort((a, b) => a - b);
   const radius = Math.sqrt(d2s[Math.min(d2s.length - 1, Math.floor(d2s.length * 0.92))]);
+  return { center: new THREE.Vector3(cx, cy, cz), radius };
+}
+
+// Distance that fits a bounding radius in the vertical FOV, with margin.
+function fitDist(radius, cap = 26) {
   const fovFit = radius / Math.tan(THREE.MathUtils.degToRad(camera.fov) * 0.5);
-  return {
-    center: new THREE.Vector3(cx, cy, cz),
-    dist: Math.min(26, Math.max(3.5, fovFit * 1.3)),
-  };
+  return Math.min(cap, Math.max(3.5, fovFit * 1.3));
+}
+
+// Camera framing (bounding sphere, fit with margin) of a doc set.
+function scopeFraming(docSet) {
+  const b = layoutBounds(docSet);
+  return b && { center: b.center, dist: fitDist(b.radius) };
 }
 
 // Build the scope for entering (level, topicId): member docs, plus the first
@@ -620,33 +705,40 @@ function buildScope(level, topicId) {
   };
 }
 
+const MAX_SWING = 0.7;   // rad: no flight may relocate around the cloud
+const POLAR_PAD = 0.55;  // rad: approaches stay out of top-down/bottom-up caps
+
 function flyTo(center, dist, pendingTier = null, sepAxis = null) {
   stopCinematic();
   const dir = camera.position.clone().sub(center);
   if (dir.lengthSq() < 1e-6) dir.set(0, 0.25, 1);
   dir.normalize();
-  // View a fork so the two biggest children project apart VERTICALLY on
-  // screen (labels are wide but short, so vertical separation declutters
-  // best): look along up-with-the-axis-component-removed, which makes the
-  // separation axis map to pure screen-y.
+  const dir0 = dir.clone();
+  // A fork should read as two children on screen: take the CLOSEST direction
+  // perpendicular to their separation axis (kills the depth overlap) rather
+  // than composing a whole new angle. The flight stays a small deliberate
+  // arc — a little fancy, never a swoop over the cloud.
   if (sepAxis) {
-    const cand = new THREE.Vector3(0, 1, 0)
-      .addScaledVector(sepAxis, -sepAxis.y); // up ⊥ axis, in the (up, axis) plane
-    if (cand.lengthSq() > 0.05) {
-      if (cand.dot(dir) < 0) cand.negate(); // stay on the camera's side
-      dir.copy(cand.normalize());
+    const perp = dir.clone().addScaledVector(sepAxis, -dir.dot(sepAxis));
+    if (perp.lengthSq() > 1e-4) dir.copy(perp.normalize());
+  }
+  const swing = dir0.angleTo(dir);
+  if (swing > MAX_SWING) dir.copy(dir0.lerp(dir, MAX_SWING / swing)).normalize();
+  const pol = Math.acos(THREE.MathUtils.clamp(dir.y, -1, 1));
+  const polC = THREE.MathUtils.clamp(pol, POLAR_PAD, Math.PI - POLAR_PAD);
+  if (polC !== pol) {
+    const xz = Math.hypot(dir.x, dir.z);
+    if (xz > 1e-6) {
+      const s = Math.sin(polC) / xz;
+      dir.x *= s; dir.z *= s;
     } else {
-      // Axis is nearly vertical: any view perpendicular to it works.
-      const perp = dir.clone().addScaledVector(sepAxis, -dir.dot(sepAxis));
-      if (perp.lengthSq() > 1e-4) dir.copy(perp.normalize());
+      dir.x = Math.sin(polC); dir.z = 0;
     }
+    dir.y = Math.cos(polC);
   }
   fly.active = true;
   fly.t0 = performance.now();
   fly.pendingTier = pendingTier;
-  // Clamp free zoom around the new framing so the user can't tumble away.
-  controls.minDistance = Math.max(1.5, dist * 0.3);
-  controls.maxDistance = dist * 2.4;
   controls.smoothTime = FLY_SMOOTH;
   const to = center.clone().addScaledVector(dir, dist);
   const started = fly.t0;
@@ -717,9 +809,7 @@ function navigateToCrumb(index) {
   crumbs = crumbs.slice(0, index + 1);
   const scope = currentScope();
   if (!scope) {
-    flyTo(new THREE.Vector3(0, 0, 0), HOME_DIST, 0);
-    controls.minDistance = 6;
-    controls.maxDistance = 60;
+    flyTo(zoom.home.center, zoom.tierDist[0], 0);
     if (zoom.ladder[0] === currentLevel) {
       applyScope(); // no tier change coming
     } else {
@@ -743,7 +833,8 @@ function navigateToCrumb(index) {
 
 function upOneLevel() {
   if (selectedTopic !== null) { clearIsolation(); return; }
-  if (crumbs.length > 0) navigateToCrumb(crumbs.length - 2);
+  if (crumbs.length > 0) { navigateToCrumb(crumbs.length - 2); return; }
+  if (zoom.tier > 0) setShotTier(zoom.tier - 1); // root: step a rung coarser
 }
 
 function clearIsolation() {
@@ -932,7 +1023,7 @@ function createUI() {
   controlBar.className = 'panel';
   controlBar.innerHTML = `
     <div id="bar-row">
-      <span id="breadcrumb" title="Click a topic label to drill in · Esc or double-click to go up"></span>
+      <span id="breadcrumb" title="Scroll to step levels · click a label (or scroll on it) to drill in · Esc, double-click or scroll up to go back out"></span>
       <span class="bar-div"></span>
       <span class="mode-group">
         <button id="mode-topic" class="mode-btn active">Topic</button><button id="mode-time" class="mode-btn">Time</button>
@@ -1319,7 +1410,7 @@ function updateTopicHover(topicId) {
 // path, and 5.3k projections per mousemove is cheap. Returns the buffer index
 // of the nearest drawn point within a small px radius, or -1.
 const _pickMat = new THREE.Matrix4();
-function pickPoint(px, py) {
+function pickPoint(px, py, radius = 9) {
   if (!pointsMesh) return -1;
   _pickMat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
   const me = _pickMat.elements;
@@ -1327,7 +1418,7 @@ function pickPoint(px, py) {
   const w = window.innerWidth, h = window.innerHeight;
   const n = Math.min(pointsMesh.count, positions.length);
   const scope = currentScope();
-  let best = -1, bestD2 = 9 * 9; // 9px grab radius
+  let best = -1, bestD2 = radius * radius;
   for (let i = 0; i < n; i++) {
     // Dimmed points aren't hoverable: outside the drilled region, or outside
     // an isolated topic.
@@ -1346,9 +1437,48 @@ function pickPoint(px, py) {
   return best;
 }
 
+// Individual conversations are only selectable once the view is ABOUT
+// conversations: a bottomed-out drill scope or a legend-isolated topic.
+// Everywhere else the level's regions are the subjects, so points stand for
+// their region — hover highlights it, click enters it.
+function conversationsSelectable() {
+  if (selectedTopic !== null) return true;
+  const scope = currentScope();
+  return !!scope && scope.childLevel === scope.level;
+}
+
+// The camera never stops, so hover can't be an event-time snapshot: labels
+// glide and points drift under a stationary cursor. onMouseMove just records
+// the cursor; resolveHover re-derives what's under it EVERY FRAME, so the
+// hover card and click targets are always true at the moment of the click.
+let mouse = { x: 0, y: 0, seen: false };
+
 function onMouseMove(e) {
-  // Label rects take precedence over point hover: labels are navigation.
-  const lab = labelSystem ? labelSystem.labelAt(e.clientX, e.clientY) : null;
+  mouse.x = e.clientX; mouse.y = e.clientY; mouse.seen = true;
+  resolveHover();
+}
+
+function resolveHover() {
+  if (!mouse.seen || !labelSystem) return;
+
+  // Region mode gets a fat grab radius: the subject is the cluster's area,
+  // not an individual point, so gaps between points shouldn't drop the hover.
+  const conv = conversationsSelectable();
+  const hit = pickPoint(mouse.x, mouse.y, conv ? 9 : 28);
+
+  // Conversation mode: points beat label rects — a label may not steal the
+  // conversations under it. Everywhere else labels win: they're navigation.
+  if (conv && hit !== -1) {
+    const index = docOrder[hit];
+    const changed = hoveredIndex !== index;
+    hoveredIndex = index;
+    setHoverTopic(null);
+    if (changed) updateInfo(index);
+    renderer.domElement.style.cursor = 'pointer';
+    return;
+  }
+
+  const lab = labelSystem.labelAt(mouse.x, mouse.y);
   if (lab) {
     if (hoverTopic !== lab.topicId) updateTopicHover(lab.topicId);
     setHoverTopic(lab.topicId);
@@ -1356,24 +1486,26 @@ function onMouseMove(e) {
     renderer.domElement.style.cursor = 'pointer';
     return;
   }
-  setHoverTopic(null);
 
-  const hit = pickPoint(e.clientX, e.clientY);
-
-  if (hit !== -1) {
-    const index = docOrder[hit]; // buffer idx -> doc idx
-    if (hoveredIndex !== index) {
-      hoveredIndex = index;
-      updateInfo(index);
+  if (hit !== -1 && !conv) {
+    // Region mode: hovering any point in a cluster hovers the region itself
+    // (only regions the scope actually labels — not unclustered noise).
+    hoveredIndex = -1;
+    const t = getTopicForDoc(docOrder[hit]);
+    const scope = currentScope();
+    if (t !== -1 && (!scope || scope.childTopics.has(t))) {
+      if (hoverTopic !== t) updateTopicHover(t);
+      setHoverTopic(t);
       renderer.domElement.style.cursor = 'pointer';
+      return;
     }
-  } else {
-    if (hoveredIndex !== -1) {
-      hoveredIndex = -1;
-      updateInfo(null);
-    }
-    renderer.domElement.style.cursor = 'default';
   }
+  setHoverTopic(null);
+  if (hoveredIndex !== -1) {
+    hoveredIndex = -1;
+    updateInfo(null);
+  }
+  renderer.domElement.style.cursor = 'default';
 }
 
 function wasDrag(e) {
@@ -1389,14 +1521,17 @@ function onClick(e) {
   }
   if (hoveredIndex !== -1) {
     showDetail(hoveredIndex);
+    return;
   }
+  // Region mode: a click anywhere in a hovered region enters it.
+  if (hoverTopic !== null) drillInto(hoverTopic);
 }
 
 // Double-click on empty space climbs one tier.
 function onDblClick(e) {
   if (wasDrag(e)) return;
   if (labelSystem && labelSystem.labelAt(e.clientX, e.clientY)) return;
-  if (hoveredIndex !== -1) return;
+  if (hoveredIndex !== -1 || hoverTopic !== null) return;
   upOneLevel();
 }
 
@@ -1482,22 +1617,24 @@ function animate() {
   tickPlayback();
   tickCinematic();
   tickFly();
+  tickIdleOrbit(dt);
   // camera-controls drives its own setLookAt flights; only the manual
   // cinematic orbit moves the camera behind its back.
   if (!cine.active) controls.update(dt);
-  tickSemanticZoom();
   tickColorAnim();
   tickPointPresence();
   if (labelSystem) {
     labelSystem.update(camera,
       { w: window.innerWidth, h: window.innerHeight }, dt, getPanelRects(now));
   }
+  resolveHover(); // after labels move: hover must be true against THIS frame
   renderer.render(scene, camera);
 }
 
 async function main() {
   await loadData();
   await init();
+  await ensureLabelFont(); // font must be resident before the SDF atlas rasterizes
   createUI();
   createPoints();
   labelSystem = createLabelSystem(scene);
@@ -1517,8 +1654,14 @@ async function main() {
     get docOrder() { return docOrder; },
     get fly() { return fly; },
     get hoverTopic() { return hoverTopic; },
+    get tier() { return zoom.tier; },
+    get hoveredIndex() { return hoveredIndex; },
+    topicAt(x, y) { const h = pickPoint(x, y); return h === -1 ? null : getTopicForDoc(docOrder[h]); },
+    labelTopicAt(x, y) { return labelSystem.labelAt(x, y)?.topicId ?? null; },
     drill(topicId) { drillInto(topicId); },
     up() { upOneLevel(); },
+    stepDeeper() { stepDeeper(); },
+    stepOut() { stepOut(); },
     setDist(d) { controls.dollyTo(d, false); },
   };
 }

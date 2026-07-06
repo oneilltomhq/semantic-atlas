@@ -5,6 +5,10 @@ data/
 imports/*
 !imports/README.md
 
+# the viewer's runtime dataset is personal (conversation titles, embeddings).
+# fonts under public/ are shipped assets and stay tracked.
+three-app/public/data/
+
 node_modules/
 dist/
 .venv/

@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@oneilltom/lib3':
-        specifier: ^0.3.0
-        version: 0.3.0(three@0.182.0)
+        specifier: ^0.4.0
+        version: 0.4.0(three@0.182.0)
       camera-controls:
         specifier: ^3.1.2
         version: 3.1.2(three@0.182.0)
@@ -179,8 +179,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@oneilltom/lib3@0.3.0':
-    resolution: {integrity: sha512-JpeosA5sLCu7s4y1gpK5rx+n/KaX6jxBSXTPGxPn65FEwm9FskjD0tUmS+1T9qYa486LoMdAy8cK6mkF6+Hjcg==}
+  '@oneilltom/lib3@0.4.0':
+    resolution: {integrity: sha512-ovH2gsS4TwrkIuTd0cXbzVM4PZzfKEGVRyA1z5HR17GCW6RLgDC/Slw4Ojb9DB0bynpnlMwOmcWCMgr3gHSFIg==}
     peerDependencies:
       three: '>=0.180.0'
 
@@ -502,7 +502,7 @@ snapshots:
   '@esbuild/win32-x64@0.27.2':
     optional: true
 
-  '@oneilltom/lib3@0.3.0(three@0.182.0)':
+  '@oneilltom/lib3@0.4.0(three@0.182.0)':
     dependencies:
       three: 0.182.0
 
